@@ -19,7 +19,7 @@ import (
 	"github.com/fatih/color"
 )
 
-const version = "4.2.1"
+const version = "4.3.0"
 
 func clearScreen() {
 	fmt.Print("\033[H\033[2J\033[3J")
@@ -57,6 +57,26 @@ func exitWithConfigError(err error) {
 		color.New(color.FgRed).Println("Error: " + err.Error())
 	}
 	os.Exit(1)
+}
+
+func runXrayPreflight(ports []int) {
+	fmt.Println()
+	color.New(color.FgCyan).Println("Checking your Xray configuration with the Xray core...")
+	notes, err := scanner.PreflightXrayConfig(ports)
+	if err != nil {
+		fmt.Println()
+		color.New(color.FgRed, color.Bold).Println("XRAY CONFIGURATION ERROR!")
+		color.New(color.FgYellow).Println("The scan was not started because your configuration cannot be used.")
+		fmt.Println()
+		color.New(color.FgWhite).Println(err.Error())
+		fmt.Println()
+		color.New(color.FgWhite).Println("Fix the configuration (choose Xray scan again and edit it), then run the scanner again.")
+		os.Exit(1)
+	}
+	for _, note := range notes {
+		color.New(color.FgYellow).Println("Note: " + note)
+	}
+	color.New(color.FgGreen).Println("Xray configuration check passed!")
 }
 
 func askScanMode() int {
@@ -254,6 +274,9 @@ func main() {
 	}
 
 	scanner.SetPorts(scanPorts)
+	if mode == 2 {
+		runXrayPreflight(scanPorts)
+	}
 	multiPort := scanner.MultiPort()
 
 	unit := "IPs"
