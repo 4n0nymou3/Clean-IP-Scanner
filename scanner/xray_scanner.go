@@ -90,7 +90,11 @@ func adjustStreamSettingsSecurity(ss map[string]interface{}, protocol string, p 
 		ss["security"] = "none"
 	} else if strings.ToLower(newSecurity) == "tls" {
 		if _, ok := ss["tlsSettings"].(map[string]interface{}); !ok {
-			ss["tlsSettings"] = map[string]interface{}{"allowInsecure": true}
+			tlsSettings := map[string]interface{}{}
+			if h := transportHost(ss); h != "" {
+				tlsSettings["serverName"] = h
+			}
+			ss["tlsSettings"] = tlsSettings
 		}
 		delete(ss, "realitySettings")
 		ss["security"] = "tls"
@@ -122,9 +126,11 @@ var xrayFirstFailures []xrayFailReason
 var allowedStreamFields = map[string]bool{
 	"network": true, "security": true, "tlsSettings": true,
 	"realitySettings": true, "wsSettings": true, "grpcSettings": true,
-	"tcpSettings": true, "httpSettings": true, "quicSettings": true,
-	"dsSettings": true, "httpupgradeSettings": true, "splithttpSettings": true,
-	"sockopt": true,
+	"tcpSettings": true, "rawSettings": true, "httpSettings": true,
+	"quicSettings": true, "dsSettings": true, "httpupgradeSettings": true,
+	"splithttpSettings": true, "xhttpSettings": true, "kcpSettings": true,
+	"hysteriaSettings": true, "masqueSettings": true, "xdriveSettings": true,
+	"finalmask": true, "sockopt": true,
 }
 
 var urlPlaceholders = []string{
@@ -243,13 +249,32 @@ func waitForSocksReady(p int, timeout time.Duration) error {
 	return fmt.Errorf("core not ready on port %d after %v", p, timeout)
 }
 
+func waitForSocksOrExit(p int, timeout time.Duration, exited <-chan struct{}) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-exited:
+			return true, fmt.Errorf("core exited before port %d was ready", p)
+		default:
+		}
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", p), 100*time.Millisecond)
+		if err == nil {
+			conn.Close()
+			return false, nil
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return false, fmt.Errorf("core not ready on port %d after %v", p, timeout)
+}
+
 func cleanStreamSettings(ss map[string]interface{}) map[string]interface{} {
 	clean := make(map[string]interface{})
 	for k, v := range ss {
-		if allowedStreamFields[k] {
+		if allowedStreamFields[k] && v != nil {
 			clean[k] = v
 		}
 	}
+	stripInsecureTLS(clean)
 	return clean
 }
 
@@ -307,37 +332,8 @@ func validateURLConfig(rawURL string) error {
 			return fmt.Errorf("config contains placeholder value '%s' — please replace with your real config", p)
 		}
 	}
-	switch scheme {
-	case "vmess":
-		encoded := strings.TrimPrefix(rawURL, "vmess://")
-		if idx := strings.Index(encoded, "#"); idx != -1 {
-			encoded = encoded[:idx]
-		}
-		decoded, err := base64DecodeAny(encoded)
-		if err != nil {
-			return fmt.Errorf("invalid vmess URL: cannot decode base64 content")
-		}
-		var v map[string]interface{}
-		if err := json.Unmarshal(decoded, &v); err != nil {
-			return fmt.Errorf("invalid vmess URL: cannot parse inner JSON")
-		}
-		if id, _ := v["id"].(string); id == "" {
-			return fmt.Errorf("vmess config missing 'id' field")
-		}
-		if add, _ := v["add"].(string); add == "" {
-			return fmt.Errorf("vmess config missing server address ('add' field)")
-		}
-	default:
-		u, err := url.Parse(rawURL)
-		if err != nil {
-			return fmt.Errorf("cannot parse URL: %v", err)
-		}
-		if u.User.Username() == "" {
-			return fmt.Errorf("config missing credentials (uuid or password)")
-		}
-		if u.Hostname() == "" {
-			return fmt.Errorf("config missing server address")
-		}
+	if _, err := buildOutboundFromURL(rawURL, preflightPlaceholderIP, 0); err != nil {
+		return err
 	}
 	return nil
 }
@@ -402,6 +398,11 @@ func validateJSONConfig(content string) error {
 			return fmt.Errorf("config contains placeholder value '%s' — please replace with your real config", p)
 		}
 	}
+	tempPath, _, err := createTempConfigFromContent(content, false, preflightPlaceholderIP, 1080, 0)
+	if err != nil {
+		return err
+	}
+	os.Remove(tempPath)
 	return nil
 }
 
@@ -463,94 +464,8 @@ func readXrayConfig() (string, bool, error) {
 	return strings.TrimSpace(string(data)), false, nil
 }
 
-func buildStreamSettings(network, security, sni, fp, path, headerHost string, allowInsecure bool, pbk, sid, spx string) map[string]interface{} {
-	if network == "" {
-		network = "tcp"
-	}
-	ss := map[string]interface{}{"network": network}
-	switch strings.ToLower(security) {
-	case "tls":
-		tlsSettings := map[string]interface{}{"allowInsecure": allowInsecure}
-		if sni != "" {
-			tlsSettings["serverName"] = sni
-		}
-		if fp != "" {
-			tlsSettings["fingerprint"] = fp
-		}
-		ss["security"] = "tls"
-		ss["tlsSettings"] = tlsSettings
-	case "reality":
-		realitySettings := map[string]interface{}{"show": false}
-		if sni != "" {
-			realitySettings["serverName"] = sni
-		}
-		if fp != "" {
-			realitySettings["fingerprint"] = fp
-		}
-		if pbk != "" {
-			realitySettings["publicKey"] = pbk
-		}
-		if sid != "" {
-			realitySettings["shortId"] = sid
-		}
-		if spx != "" {
-			realitySettings["spiderX"] = spx
-		}
-		ss["security"] = "reality"
-		ss["realitySettings"] = realitySettings
-	default:
-		ss["security"] = "none"
-	}
-	switch strings.ToLower(network) {
-	case "ws":
-		wsSettings := map[string]interface{}{}
-		if path != "" {
-			wsSettings["path"] = path
-		}
-		if headerHost != "" {
-			wsSettings["headers"] = map[string]interface{}{"Host": headerHost}
-		}
-		ss["wsSettings"] = wsSettings
-	case "grpc":
-		grpcSettings := map[string]interface{}{}
-		if path != "" {
-			grpcSettings["serviceName"] = path
-		}
-		ss["grpcSettings"] = grpcSettings
-	case "http", "h2":
-		httpSettings := map[string]interface{}{}
-		if path != "" {
-			httpSettings["path"] = path
-		}
-		if headerHost != "" {
-			httpSettings["host"] = []interface{}{headerHost}
-		}
-		ss["network"] = "http"
-		ss["httpSettings"] = httpSettings
-	case "httpupgrade":
-		httpUpSettings := map[string]interface{}{}
-		if path != "" {
-			httpUpSettings["path"] = path
-		}
-		if headerHost != "" {
-			httpUpSettings["host"] = headerHost
-		}
-		ss["httpupgradeSettings"] = httpUpSettings
-	case "splithttp":
-		splitSettings := map[string]interface{}{}
-		if path != "" {
-			splitSettings["path"] = path
-		}
-		if headerHost != "" {
-			splitSettings["host"] = headerHost
-		}
-		ss["splithttpSettings"] = splitSettings
-	}
-	return ss
-}
-
 func parseVlessURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURL)
+	u, err := url.Parse(stripFragment(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("invalid VLESS URL: %v", err)
 	}
@@ -558,39 +473,31 @@ func parseVlessURL(rawURL string, scanIP string, override int) (map[string]inter
 	if uuid == "" {
 		return nil, fmt.Errorf("config missing UUID")
 	}
-	p := xrayPort
-	if ps := u.Port(); ps != "" {
-		if pInt, e := strconv.Atoi(ps); e == nil {
-			p = pInt
-		}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("config missing server address")
 	}
-	if override != 0 {
-		p = override
+	p, err := linkPort(u, override)
+	if err != nil {
+		return nil, err
 	}
-	q := u.Query()
-	network := q.Get("type")
-	if network == "" {
-		network = "tcp"
+	q, err := parseLinkParams(u.RawQuery)
+	if err != nil {
+		return nil, err
 	}
-	security := q.Get("security")
-	security = adjustSecurityForPort(security, p, override)
-	sni := q.Get("sni")
-	if sni == "" {
-		sni = q.Get("peer")
+	ss, err := buildStreamFromParams(q, "", p, override)
+	if err != nil {
+		return nil, err
 	}
-	fp := q.Get("fp")
-	path, _ := url.QueryUnescape(q.Get("path"))
-	headerHost := q.Get("host")
-	flow := q.Get("flow")
-	if strings.ToLower(security) != "tls" && strings.ToLower(security) != "reality" {
+	flow := q["flow"]
+	if sec, _ := ss["security"].(string); sec != "tls" && sec != "reality" {
 		flow = ""
 	}
-	allowInsecure := q.Get("allowInsecure") == "1" || q.Get("insecure") == "1"
-	pbk := q.Get("pbk")
-	sid := q.Get("sid")
-	spx := q.Get("spx")
+	encryption := q["encryption"]
+	if encryption == "" {
+		encryption = "none"
+	}
 	user := map[string]interface{}{
-		"id": uuid, "encryption": "none", "level": float64(8),
+		"id": uuid, "encryption": encryption, "level": float64(8),
 	}
 	if flow != "" {
 		user["flow"] = flow
@@ -606,37 +513,45 @@ func parseVlessURL(rawURL string, scanIP string, override int) (map[string]inter
 	return map[string]interface{}{
 		"protocol":       "vless",
 		"settings":       settings,
-		"streamSettings": buildStreamSettings(network, security, sni, fp, path, headerHost, allowInsecure, pbk, sid, spx),
+		"streamSettings": ss,
 		"tag":            "proxy",
 	}, nil
 }
 
 func parseVmessURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
-	encoded := strings.TrimPrefix(rawURL, "vmess://")
-	if idx := strings.Index(encoded, "#"); idx != -1 {
-		encoded = encoded[:idx]
-	}
+	encoded := strings.TrimPrefix(stripFragment(rawURL), "vmess://")
 	decoded, err := base64DecodeAny(encoded)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode config: %v", err)
+		return nil, fmt.Errorf("invalid vmess URL: cannot decode base64 content")
 	}
 	var v map[string]interface{}
 	if err := json.Unmarshal(decoded, &v); err != nil {
-		return nil, fmt.Errorf("invalid config format: %v", err)
+		return nil, fmt.Errorf("invalid vmess URL: cannot parse inner JSON")
+	}
+	id, _ := v["id"].(string)
+	if id == "" {
+		return nil, fmt.Errorf("vmess config missing 'id' field")
+	}
+	if add, _ := v["add"].(string); add == "" {
+		return nil, fmt.Errorf("vmess config missing server address ('add' field)")
 	}
 	p := xrayPort
 	switch pv := v["port"].(type) {
 	case float64:
 		p = int(pv)
 	case string:
-		if pInt, e := strconv.Atoi(pv); e == nil {
-			p = pInt
+		pInt, e := strconv.Atoi(strings.TrimSpace(pv))
+		if e != nil {
+			return nil, fmt.Errorf("invalid server port '%s' — it must be a number between 1 and 65535", pv)
 		}
+		p = pInt
+	}
+	if p < 1 || p > 65535 {
+		return nil, fmt.Errorf("invalid server port %d — it must be a number between 1 and 65535", p)
 	}
 	if override != 0 {
 		p = override
 	}
-	id, _ := v["id"].(string)
 	aid := 0
 	switch a := v["aid"].(type) {
 	case float64:
@@ -650,16 +565,20 @@ func parseVmessURL(rawURL string, scanIP string, override int) (map[string]inter
 	if security == "" {
 		security = "auto"
 	}
-	network, _ := v["net"].(string)
-	if network == "" {
-		network = "tcp"
+	str := func(key string) string {
+		s, _ := v[key].(string)
+		return strings.TrimSpace(s)
 	}
-	tlsSecurity, _ := v["tls"].(string)
-	tlsSecurity = adjustSecurityForPort(tlsSecurity, p, override)
-	sni, _ := v["sni"].(string)
-	fp, _ := v["fp"].(string)
-	path, _ := v["path"].(string)
-	headerHost, _ := v["host"].(string)
+	q := map[string]string{
+		"type": str("net"), "security": str("tls"), "sni": str("sni"),
+		"fp": str("fp"), "alpn": str("alpn"), "path": str("path"),
+		"host": str("host"), "mode": str("mode"), "extra": str("extra"),
+		"servicename": str("servicename"), "authority": str("authority"),
+	}
+	ss, err := buildStreamFromParams(q, "", p, override)
+	if err != nil {
+		return nil, err
+	}
 	settings := map[string]interface{}{
 		"vnext": []interface{}{
 			map[string]interface{}{
@@ -676,13 +595,13 @@ func parseVmessURL(rawURL string, scanIP string, override int) (map[string]inter
 	return map[string]interface{}{
 		"protocol":       "vmess",
 		"settings":       settings,
-		"streamSettings": buildStreamSettings(network, tlsSecurity, sni, fp, path, headerHost, false, "", "", ""),
+		"streamSettings": ss,
 		"tag":            "proxy",
 	}, nil
 }
 
 func parseTrojanURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
-	u, err := url.Parse(rawURL)
+	u, err := url.Parse(stripFragment(rawURL))
 	if err != nil {
 		return nil, fmt.Errorf("invalid config URL: %v", err)
 	}
@@ -690,36 +609,21 @@ func parseTrojanURL(rawURL string, scanIP string, override int) (map[string]inte
 	if password == "" {
 		return nil, fmt.Errorf("config missing password")
 	}
-	p := xrayPort
-	if ps := u.Port(); ps != "" {
-		if pInt, e := strconv.Atoi(ps); e == nil {
-			p = pInt
-		}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("config missing server address")
 	}
-	if override != 0 {
-		p = override
+	p, err := linkPort(u, override)
+	if err != nil {
+		return nil, err
 	}
-	q := u.Query()
-	network := q.Get("type")
-	if network == "" {
-		network = "tcp"
+	q, err := parseLinkParams(u.RawQuery)
+	if err != nil {
+		return nil, err
 	}
-	security := q.Get("security")
-	if security == "" {
-		security = "tls"
+	ss, err := buildStreamFromParams(q, "tls", p, override)
+	if err != nil {
+		return nil, err
 	}
-	security = adjustSecurityForPort(security, p, override)
-	sni := q.Get("sni")
-	if sni == "" {
-		sni = q.Get("peer")
-	}
-	fp := q.Get("fp")
-	path, _ := url.QueryUnescape(q.Get("path"))
-	headerHost := q.Get("host")
-	allowInsecure := q.Get("allowInsecure") == "1" || q.Get("insecure") == "1"
-	pbk := q.Get("pbk")
-	sid := q.Get("sid")
-	spx := q.Get("spx")
 	settings := map[string]interface{}{
 		"servers": []interface{}{
 			map[string]interface{}{
@@ -731,14 +635,42 @@ func parseTrojanURL(rawURL string, scanIP string, override int) (map[string]inte
 	return map[string]interface{}{
 		"protocol":       "trojan",
 		"settings":       settings,
-		"streamSettings": buildStreamSettings(network, security, sni, fp, path, headerHost, allowInsecure, pbk, sid, spx),
+		"streamSettings": ss,
 		"tag":            "proxy",
 	}, nil
+}
+
+func buildOutboundFromURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
+	scheme := strings.ToLower(strings.SplitN(rawURL, "://", 2)[0])
+	var (
+		outbound map[string]interface{}
+		err      error
+	)
+	switch scheme {
+	case "vless":
+		outbound, err = parseVlessURL(rawURL, scanIP, override)
+	case "vmess":
+		outbound, err = parseVmessURL(rawURL, scanIP, override)
+	case "trojan":
+		outbound, err = parseTrojanURL(rawURL, scanIP, override)
+	case "ss", "shadowsocks":
+		outbound, err = parseSSURL(rawURL, scanIP, override)
+	default:
+		return nil, fmt.Errorf("unsupported scheme: %s", scheme)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := validateOutbound(outbound); err != nil {
+		return nil, err
+	}
+	return outbound, nil
 }
 
 func parseSSURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
 	var method, password string
 	p := xrayPort
+	rawURL = stripFragment(rawURL)
 	u, parseErr := url.Parse(rawURL)
 	if parseErr == nil && u.Host != "" {
 		userInfo := u.User.String()
@@ -756,9 +688,11 @@ func parseSSURL(rawURL string, scanIP string, override int) (map[string]interfac
 			}
 		}
 		if ps := u.Port(); ps != "" {
-			if pInt, e := strconv.Atoi(ps); e == nil {
-				p = pInt
+			pInt, e := strconv.Atoi(ps)
+			if e != nil || pInt < 1 || pInt > 65535 {
+				return nil, fmt.Errorf("invalid server port '%s' — it must be a number between 1 and 65535", ps)
 			}
+			p = pInt
 		}
 	} else {
 		encoded := strings.TrimPrefix(rawURL, "ss://")
@@ -809,7 +743,7 @@ func parseSSURL(rawURL string, scanIP string, override int) (map[string]interfac
 
 func buildBaseConfig(inbound, outbound map[string]interface{}) map[string]interface{} {
 	return map[string]interface{}{
-		"log": map[string]interface{}{"loglevel": "none"},
+		"log":      map[string]interface{}{"loglevel": "none"},
 		"inbounds": []interface{}{inbound},
 		"outbounds": []interface{}{
 			outbound,
@@ -847,23 +781,7 @@ func buildConfigFromURL(rawURL string, scanIP string, socksPort int, override in
 		"protocol": "socks", "listen": "127.0.0.1", "port": float64(socksPort),
 		"settings": map[string]interface{}{"auth": "noauth", "udp": false},
 	}
-	scheme := strings.ToLower(strings.SplitN(rawURL, "://", 2)[0])
-	var (
-		outbound map[string]interface{}
-		err      error
-	)
-	switch scheme {
-	case "vless":
-		outbound, err = parseVlessURL(rawURL, scanIP, override)
-	case "vmess":
-		outbound, err = parseVmessURL(rawURL, scanIP, override)
-	case "trojan":
-		outbound, err = parseTrojanURL(rawURL, scanIP, override)
-	case "ss", "shadowsocks":
-		outbound, err = parseSSURL(rawURL, scanIP, override)
-	default:
-		return "", nil, fmt.Errorf("unsupported scheme: %s", scheme)
-	}
+	outbound, err := buildOutboundFromURL(rawURL, scanIP, override)
 	if err != nil {
 		return "", nil, err
 	}
@@ -879,6 +797,10 @@ func createTempConfigWithIP(ip string, socksPort int, override int) (string, *xr
 	if err != nil {
 		return "", nil, err
 	}
+	return createTempConfigFromContent(content, isURL, ip, socksPort, override)
+}
+
+func createTempConfigFromContent(content string, isURL bool, ip string, socksPort int, override int) (string, *xraySocksInfo, error) {
 	if isURL {
 		return buildConfigFromURL(content, ip, socksPort, override)
 	}
@@ -967,6 +889,11 @@ func createTempConfigWithIP(ip string, socksPort int, override int) (string, *xr
 		return "", nil, fmt.Errorf("no supported proxy outbound found in config")
 	}
 	protocol, _ := proxyOutbound["protocol"].(string)
+	if raw, has := proxyOutbound["streamSettings"]; has && raw != nil {
+		if _, isObj := raw.(map[string]interface{}); !isObj {
+			return "", nil, fmt.Errorf("'streamSettings' must be a JSON object")
+		}
+	}
 	settings, ok := proxyOutbound["settings"].(map[string]interface{})
 	if !ok {
 		return "", nil, fmt.Errorf("proxy outbound has no 'settings' field")
@@ -975,6 +902,23 @@ func createTempConfigWithIP(ip string, socksPort int, override int) (string, *xr
 	switch strings.ToLower(protocol) {
 	case "vless", "vmess":
 		vnextRaw, ok := settings["vnext"]
+		if !ok && strings.ToLower(protocol) == "vless" && settings["address"] != nil {
+			settings["address"] = ip
+			if override != 0 {
+				settings["port"] = float64(override)
+			}
+			if ss, ok := proxyOutbound["streamSettings"].(map[string]interface{}); ok {
+				currentSecurity, _ := ss["security"].(string)
+				finalSecurity := adjustSecurityForPort(currentSecurity, override, override)
+				if strings.ToLower(finalSecurity) != "tls" && strings.ToLower(finalSecurity) != "reality" {
+					delete(settings, "flow")
+				}
+			} else {
+				delete(settings, "flow")
+			}
+			ipUpdated = true
+			break
+		}
 		if !ok {
 			return "", nil, fmt.Errorf("outbound missing 'vnext'")
 		}
@@ -1042,6 +986,9 @@ func createTempConfigWithIP(ip string, socksPort int, override int) (string, *xr
 		cleanedSS = adjustStreamSettingsSecurity(cleanedSS, protocol, override)
 		cleanedProxy["streamSettings"] = cleanedSS
 		dialerProxyTag = getDialerProxy(cleanedProxy)
+	}
+	if err := validateOutbound(cleanedProxy); err != nil {
+		return "", nil, err
 	}
 	if mux, ok := proxyOutbound["mux"].(map[string]interface{}); ok {
 		if enabled, _ := mux["enabled"].(bool); !enabled {
@@ -1117,8 +1064,8 @@ func SelfTestXray() error {
 		return fmt.Errorf("Failed to find free port for self-test: %v", err)
 	}
 	cfg := map[string]interface{}{
-		"log":      map[string]interface{}{"loglevel": "warning"},
-		"inbounds": []interface{}{map[string]interface{}{"listen": "127.0.0.1", "port": float64(testPort), "protocol": "socks", "settings": map[string]interface{}{"udp": false}}},
+		"log":       map[string]interface{}{"loglevel": "warning"},
+		"inbounds":  []interface{}{map[string]interface{}{"listen": "127.0.0.1", "port": float64(testPort), "protocol": "socks", "settings": map[string]interface{}{"udp": false}}},
 		"outbounds": []interface{}{map[string]interface{}{"protocol": "freedom"}},
 	}
 	cfgPath, err := writeTempConfig(cfg)
@@ -1178,14 +1125,27 @@ func testIPViaXray(ip *net.IPAddr, port int) (recv int, totalDelay time.Duration
 		recordDiag("configError", label, fmt.Sprintf("start core: %v", err))
 		return
 	}
+	exited := make(chan struct{})
+	go func() {
+		cmd.Wait()
+		close(exited)
+	}()
 	defer func() {
 		if cmd.Process != nil {
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			cmd.Wait()
 		}
+		<-exited
 		time.Sleep(xrayKillSleep)
 	}()
-	if err := waitForSocksReady(socksPort, xraySocksReadyTimeout); err != nil {
+	if coreExited, err := waitForSocksOrExit(socksPort, xraySocksReadyTimeout, exited); err != nil {
+		if coreExited {
+			detail := summarizeCoreOutput(stderrBuf.String())
+			if detail == "" {
+				detail = "core exited during startup"
+			}
+			recordDiag("configError", label, "core rejected config: "+detail)
+			return
+		}
 		stderrOut := strings.TrimSpace(stderrBuf.String())
 		recordDiag("startupTimeout", label, stderrOut)
 		return
