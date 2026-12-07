@@ -341,7 +341,7 @@ cp clean_ips.txt clean_ips_list.txt ~/storage/downloads/
 =================================================
 ...:..::.::: Engineered by: Anonymous :::.::..:...
 
-Version: 4.2.1
+Version: 4.3.0
 
 Optimized for Iran network conditions
 Press Ctrl+C at any time to stop and see results found so far.
@@ -495,6 +495,10 @@ vless://9b8928b1-5394-4433-bf94-6116fd5656b3@example.com:443?type=ws&security=tl
 **ذخیره و خروج از nano:** `Ctrl+O` → Enter → `Ctrl+X`
 
 **پروتکل‌های پشتیبانی‌شده:** `vless://` · `vmess://` · `trojan://` · `ss://`
+
+**ترنسپورت‌های پشتیبانی‌شده در لینک:** `tcp` · `ws` · `grpc` · `httpupgrade` · `xhttp` (شامل حالت‌های `auto`، `packet-up`، `stream-up` و `stream-one`) و امنیت‌های `none` · `tls` · `reality`
+
+> نام نمایشی بعد از `#` و پارامترهای غیرضروری روی تشخیص کانفیگ اثری ندارند. قبل از شروع اسکن، کانفیگ شما با هسته‌ی Xray بررسی می‌شود و اگر معتبر نباشد، دلیل آن به‌صورت واضح نمایش داده می‌شود.
 
 ---
 
@@ -749,6 +753,10 @@ pkg install wget curl unzip
 **خطا: `unsupported protocol`**
 
 پروتکل‌های معتبر: `vless://`، `vmess://`، `trojan://`، `ss://`
+
+**خطا: `XRAY CONFIGURATION ERROR!`**
+
+هسته‌ی Xray کانفیگ شما را قبول نکرده است و اسکن شروع نمی‌شود. متن خطای زیر آن دلیل را نشان می‌دهد؛ برای مثال ترنسپورت‌های `h2` و `quic` از هسته‌ی Xray حذف شده‌اند و باید از کانفیگ `xhttp` استفاده کنید.
 
 **خطا: `no SOCKS inbound found`**
 
