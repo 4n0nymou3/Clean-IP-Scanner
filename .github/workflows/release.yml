@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version (e.g., 4.3.0)'
+        description: 'Release version (e.g., 5.0.0)'
         required: true
         type: string
       prerelease:
@@ -214,14 +214,15 @@ jobs:
             
             Press Ctrl+C to stop and see results.
             
-            ### What's New in v4.3.0
+            ### What's New in v5.0.0
             
-            - XHTTP configurations now work in Xray scan mode, including the `auto`, `packet-up`, `stream-up` and `stream-one` modes, with the correct Host, path, SNI, fingerprint and ALPN
-            - URL and JSON configurations are now processed the same way: only the real connection settings are used, so unusual display names, labels and extra fields no longer matter
-            - Settings such as `xhttpSettings` are no longer lost from JSON configurations, and encoded paths are decoded exactly once
-            - Your configuration is checked with the Xray core before the scan starts; if something is wrong, a clear English message explains what to fix instead of the scan running with a broken configuration
-            - Invalid or unsupported settings are reported clearly and are never silently replaced with another transport
-            - Xray core fallback version updated to v26.11.9
+            - Speed testing is now adaptive: if an IP shows `0.00 MB/s` for both download and upload, the scanner automatically tests the next candidates from the responsive list until 10 IPs with at least one non-zero speed are found
+            - An IP is only replaced when both displayed speeds are `0.00 MB/s`; one zero speed is still accepted
+            - Replacement stops as soon as 10 acceptable results are found, so no extra IPs are tested unnecessarily
+            - If not enough replacements exist, the tested zero-speed IPs are kept as fallback results and are never lost; untested candidates are never shown as `0.00 MB/s`
+            - Works the same in Normal and Xray modes, with single or multiple ports, and no IP:Port pair is tested twice
+            - Ctrl+C during the speed test keeps every completed result
+            - README corrected to describe the real behavior, including that the Xray-mode speed test connects directly to each candidate IP
             
             ### Xray Mode Configuration
             
