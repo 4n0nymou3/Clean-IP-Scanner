@@ -93,8 +93,8 @@ func PrintResults(results []scanner.IPResult, showPort bool) {
 			sr := fmt.Sprintf("%d/%d", r.Sended, r.Received)
 			loss := fmt.Sprintf("%.2f", r.LossRate)
 			delay := fmt.Sprintf("%dms", r.Delay)
-			downloadSpeed := fmt.Sprintf("%.2fMB/s", r.DownloadSpeed/1024/1024)
-			uploadSpeed := fmt.Sprintf("%.2fMB/s", r.UploadSpeed/1024/1024)
+			downloadSpeed := scanner.FormatSpeedMB(r.DownloadSpeed) + "MB/s"
+			uploadSpeed := scanner.FormatSpeedMB(r.UploadSpeed) + "MB/s"
 
 			rankColor(i, total).Printf(layout,
 				rank, r.IP.String(), strconv.Itoa(r.Port), sr, loss, delay, downloadSpeed, uploadSpeed)
@@ -114,8 +114,8 @@ func PrintResults(results []scanner.IPResult, showPort bool) {
 		sr := fmt.Sprintf("%d/%d", r.Sended, r.Received)
 		loss := fmt.Sprintf("%.2f", r.LossRate)
 		delay := fmt.Sprintf("%dms", r.Delay)
-		downloadSpeed := fmt.Sprintf("%.2fMB/s", r.DownloadSpeed/1024/1024)
-		uploadSpeed := fmt.Sprintf("%.2fMB/s", r.UploadSpeed/1024/1024)
+		downloadSpeed := scanner.FormatSpeedMB(r.DownloadSpeed) + "MB/s"
+		uploadSpeed := scanner.FormatSpeedMB(r.UploadSpeed) + "MB/s"
 
 		rankColor(i, total).Printf("%-4s%-20s%-6s%-6s%-8s%-11s%-11s\n",
 			rank, r.IP.String(), sr, loss, delay, downloadSpeed, uploadSpeed)
@@ -147,15 +147,15 @@ func SaveResults(results []scanner.IPResult, filename string, showPort bool) err
 	file.WriteString("#===========================================================================\n\n")
 
 	for i, r := range results {
-		line := fmt.Sprintf("%d. %s | Sent: %d | Recv: %d | Loss: %.2f | %dms | %.2f MB/s | %.2f MB/s\n",
+		line := fmt.Sprintf("%d. %s | Sent: %d | Recv: %d | Loss: %.2f | %dms | %s MB/s | %s MB/s\n",
 			i+1,
 			endpoint(r.IP, r.Port, showPort),
 			r.Sended,
 			r.Received,
 			r.LossRate,
 			r.Delay,
-			r.DownloadSpeed/1024/1024,
-			r.UploadSpeed/1024/1024,
+			scanner.FormatSpeedMB(r.DownloadSpeed),
+			scanner.FormatSpeedMB(r.UploadSpeed),
 		)
 		file.WriteString(line)
 	}
