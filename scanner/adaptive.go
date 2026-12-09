@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"strconv"
@@ -19,10 +20,84 @@ type rankedSpeedResult struct {
 	order  int
 }
 
+type searchStopReason int
+
+const (
+	stopTargetReached searchStopReason = iota
+	stopPoolExhausted
+	stopEarlyUnproductive
+	stopInterrupted
+)
+
+const (
+	earlyStopMinStreak   = 20
+	earlyStopMaxStreak   = 60
+	earlyStopWindow      = 40
+	earlyStopMinYield    = 2
+	earlyStopSignificant = 0.05
+)
+
 type speedSearchOutcome struct {
 	results    []IPResult
 	tested     int
 	acceptable int
+	reason     searchStopReason
+}
+
+type failureTracker struct {
+	recent []bool
+	streak int
+}
+
+func (f *failureTracker) record(acceptable bool) {
+	f.recent = append(f.recent, acceptable)
+	if len(f.recent) > earlyStopWindow {
+		f.recent = f.recent[1:]
+	}
+	if acceptable {
+		f.streak = 0
+	} else {
+		f.streak++
+	}
+}
+
+func (f *failureTracker) recentSuccesses() int {
+	n := 0
+	for _, ok := range f.recent {
+		if ok {
+			n++
+		}
+	}
+	return n
+}
+
+func (f *failureTracker) requiredStreak() int {
+	successes := f.recentSuccesses()
+	if successes == 0 {
+		return earlyStopMinStreak
+	}
+	rate := float64(successes) / float64(len(f.recent))
+	if rate >= 1 {
+		return earlyStopMinStreak
+	}
+	needed := int(math.Ceil(math.Log(earlyStopSignificant) / math.Log(1-rate)))
+	if needed < earlyStopMinStreak {
+		return earlyStopMinStreak
+	}
+	if needed > earlyStopMaxStreak {
+		return earlyStopMaxStreak
+	}
+	return needed
+}
+
+func (f *failureTracker) unproductive() bool {
+	if f.streak == 0 {
+		return false
+	}
+	if f.streak >= f.requiredStreak() {
+		return true
+	}
+	return len(f.recent) >= earlyStopWindow && f.recentSuccesses() < earlyStopMinYield
 }
 
 func FormatSpeedMB(bytesPerSec float64) string {
@@ -73,9 +148,16 @@ func stopRequested(stopCh <-chan struct{}) bool {
 func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target int, probe speedProbe, progress func(tested, acceptable int)) speedSearchOutcome {
 	var acceptable, fallback []rankedSpeedResult
 	tested := 0
+	reason := stopPoolExhausted
+	var tracker failureTracker
 
 	for i, pr := range candidates {
-		if len(acceptable) >= target || stopRequested(stopCh) {
+		if len(acceptable) >= target {
+			reason = stopTargetReached
+			break
+		}
+		if stopRequested(stopCh) {
+			reason = stopInterrupted
 			break
 		}
 		download, upload := probe(pr)
@@ -97,8 +179,20 @@ func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target
 		} else {
 			acceptable = append(acceptable, rankedSpeedResult{result: res, order: i})
 		}
+		tracker.record(!res.BothSpeedsZero())
 		if progress != nil {
 			progress(tested, len(acceptable))
+		}
+		if len(acceptable) >= target {
+			reason = stopTargetReached
+			break
+		}
+		if i < len(candidates)-1 && tracker.unproductive() {
+			reason = stopEarlyUnproductive
+			if stopRequested(stopCh) {
+				reason = stopInterrupted
+			}
+			break
 		}
 	}
 
@@ -122,7 +216,7 @@ func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target
 		results = append(results, e.result)
 	}
 
-	return speedSearchOutcome{results: results, tested: tested, acceptable: len(acceptable)}
+	return speedSearchOutcome{results: results, tested: tested, acceptable: len(acceptable), reason: reason}
 }
 
 func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int, header speedHeader, completed string, probe speedProbe) []IPResult {
@@ -147,6 +241,9 @@ func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int,
 		bar.grow(1, "")
 	})
 
+	if outcome.reason == stopEarlyUnproductive {
+		bar.setTotal(outcome.tested)
+	}
 	bar.done()
 
 	results := outcome.results
@@ -162,10 +259,22 @@ func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int,
 		unit = "IP:Port pairs"
 	}
 
+	untested := len(candidates) - outcome.tested
+
 	fmt.Println()
 	color.New(color.FgGreen).Printf("%s: %d clean %s found\n", completed, len(results), unit)
 	if outcome.tested > 0 {
 		color.New(color.FgCyan).Printf("Tested %d of %d candidates, %d with measurable speed\n", outcome.tested, len(candidates), outcome.acceptable)
+	}
+	switch outcome.reason {
+	case stopTargetReached:
+		color.New(color.FgCyan).Printf("Search ended: %d results with measurable speed found\n", target)
+	case stopPoolExhausted:
+		color.New(color.FgCyan).Println("Search ended: all available candidates were tested")
+	case stopEarlyUnproductive:
+		color.New(color.FgYellow).Printf("Search stopped early: recent speed tests were consistently 0.00 MB/s. %d untested candidate(s) were skipped, not judged unusable\n", untested)
+	case stopInterrupted:
+		color.New(color.FgYellow).Println("Search stopped by user (Ctrl+C), completed results were kept")
 	}
 	if fallbackShown > 0 {
 		color.New(color.FgYellow).Printf("%d result(s) with both speeds at 0.00 MB/s kept as fallback\n", fallbackShown)
