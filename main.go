@@ -19,7 +19,7 @@ import (
 	"github.com/fatih/color"
 )
 
-const version = "4.3.0"
+const version = "5.0.0"
 
 func clearScreen() {
 	fmt.Print("\033[H\033[2J\033[3J")
