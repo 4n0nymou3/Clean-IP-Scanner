@@ -7,12 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"sort"
-	"strconv"
 	"time"
 
 	"github.com/VividCortex/ewma"
-	"github.com/fatih/color"
 )
 
 const (
@@ -238,71 +235,21 @@ func uploadHandler(ip *net.IPAddr, port int) float64 {
 	return speed
 }
 
+var (
+	speedDownload = downloadHandler
+	speedUpload   = uploadHandler
+)
+
+func normalSpeedProbe(pr PingResult) (float64, float64) {
+	port := speedPortFor(pr.Port)
+	download := speedDownload(pr.IP, port)
+	upload := speedUpload(pr.IP, port)
+	return download, upload
+}
+
 func SpeedTest(stopCh <-chan struct{}, pingResults []PingResult) []IPResult {
-	barBase := len(pingResults)
-	pingResults = selectSpeedCandidates(pingResults, defaultTestNum)
-	testCount := defaultTestNum
-	testNum := testCount
-	if len(pingResults) < testCount {
-		testNum = len(pingResults)
-		testCount = testNum
+	header := func(number, candidates int) string {
+		return fmt.Sprintf("Start download & upload speed test (Minimum speed: %.2f MB/s, Number: %d, Candidates: %d)", minSpeed, number, candidates)
 	}
-
-	barPadding := "     "
-	for i := 0; i < len(strconv.Itoa(barBase)); i++ {
-		barPadding += " "
-	}
-
-	color.New(color.FgCyan).Printf("Start download & upload speed test (Minimum speed: %.2f MB/s, Number: %d, Queue: %d)\n", minSpeed, testCount, testNum)
-
-	bar := newBar(testCount, barPadding, "")
-
-	var results []IPResult
-
-	for i := 0; i < testNum; i++ {
-		select {
-		case <-stopCh:
-			goto done
-		default:
-		}
-
-		pr := pingResults[i]
-		speedPort := speedPortFor(pr.Port)
-		downloadSpeed := downloadHandler(pr.IP, speedPort)
-
-		if downloadSpeed >= minSpeed {
-			uploadSpeed := uploadHandler(pr.IP, speedPort)
-			bar.grow(1, "")
-			results = append(results, IPResult{
-				IP:            pr.IP,
-				Port:          pr.Port,
-				Sended:        pr.Sended,
-				Received:      pr.Received,
-				LossRate:      pr.GetLossRate(),
-				Delay:         int(pr.Delay.Milliseconds()),
-				DownloadSpeed: downloadSpeed,
-				UploadSpeed:   uploadSpeed,
-			})
-			if len(results) == testCount {
-				break
-			}
-		}
-	}
-
-done:
-	bar.done()
-
-	if len(results) > 0 {
-		sort.Slice(results, func(i, j int) bool {
-			return results[i].DownloadSpeed+results[i].UploadSpeed > results[j].DownloadSpeed+results[j].UploadSpeed
-		})
-	}
-
-	fmt.Println()
-	if MultiPort() {
-		color.New(color.FgGreen).Printf("Speed test completed: %d clean IP:Port pairs found\n\n", len(results))
-	} else {
-		color.New(color.FgGreen).Printf("Speed test completed: %d clean IPs found\n\n", len(results))
-	}
-	return results
+	return runSpeedPhase(stopCh, pingResults, defaultTestNum, header, "Speed test completed", normalSpeedProbe)
 }
