@@ -222,6 +222,7 @@ jobs:
             - If not enough replacements exist, the tested zero-speed IPs are kept as fallback results and are never lost; untested candidates are never shown as `0.00 MB/s`
             - Works the same in Normal and Xray modes, with single or multiple ports, and no IP:Port pair is tested twice
             - Ctrl+C during the speed test keeps every completed result
+            - The replacement search now stops early when speed tests keep returning `0.00 MB/s` for both download and upload, instead of testing the whole candidate list; completed results are always kept and untested IPs are not treated as unusable
             - README corrected to describe the real behavior, including that the Xray-mode speed test connects directly to each candidate IP
             
             ### Xray Mode Configuration
