@@ -1277,67 +1277,24 @@ func PingIPsViaXray(stopCh <-chan struct{}, ips []CompactIP, workers int, cp *Ch
 }
 
 func downloadSpeedViaXray(ip *net.IPAddr, port int) float64 {
-	bytesPerSec := downloadHandler(ip, speedPortFor(port))
+	bytesPerSec := speedDownload(ip, speedPortFor(port))
 	return bytesPerSec / (1024 * 1024)
 }
 
 func uploadSpeedViaXray(ip *net.IPAddr, port int) float64 {
-	bytesPerSec := uploadHandler(ip, speedPortFor(port))
+	bytesPerSec := speedUpload(ip, speedPortFor(port))
 	return bytesPerSec / (1024 * 1024)
 }
 
+func xraySpeedProbe(pr PingResult) (float64, float64) {
+	downloadMBps := downloadSpeedViaXray(pr.IP, pr.Port)
+	uploadMBps := uploadSpeedViaXray(pr.IP, pr.Port)
+	return downloadMBps * 1024 * 1024, uploadMBps * 1024 * 1024
+}
+
 func SpeedTestViaXray(stopCh <-chan struct{}, pingResults []PingResult) []IPResult {
-	barBase := len(pingResults)
-	pingResults = selectSpeedCandidates(pingResults, xrayTestNum)
-	testCount := xrayTestNum
-	testNum := testCount
-	if len(pingResults) < testCount {
-		testNum = len(pingResults)
-		testCount = testNum
+	header := func(number, candidates int) string {
+		return fmt.Sprintf("Start download & upload speed test (Xray mode, Number: %d, Candidates: %d)", number, candidates)
 	}
-	barPadding := "     "
-	for i := 0; i < len(strconv.Itoa(barBase)); i++ {
-		barPadding += " "
-	}
-	color.New(color.FgCyan).Printf("Start download & upload speed test (Xray mode, Number: %d, Queue: %d)\n", testCount, testNum)
-	bar := newBar(testCount, barPadding, "")
-	var results []IPResult
-	for i := 0; i < testNum; i++ {
-		select {
-		case <-stopCh:
-			goto done
-		default:
-		}
-		pr := pingResults[i]
-		downloadMBps := downloadSpeedViaXray(pr.IP, pr.Port)
-		uploadMBps := uploadSpeedViaXray(pr.IP, pr.Port)
-		bar.grow(1, "")
-		results = append(results, IPResult{
-			IP:            pr.IP,
-			Port:          pr.Port,
-			Sended:        pr.Sended,
-			Received:      pr.Received,
-			LossRate:      pr.GetLossRate(),
-			Delay:         int(pr.Delay.Milliseconds()),
-			DownloadSpeed: downloadMBps * 1024 * 1024,
-			UploadSpeed:   uploadMBps * 1024 * 1024,
-		})
-		if len(results) == testCount {
-			break
-		}
-	}
-done:
-	bar.done()
-	if len(results) > 0 {
-		sort.Slice(results, func(i, j int) bool {
-			return results[i].DownloadSpeed+results[i].UploadSpeed > results[j].DownloadSpeed+results[j].UploadSpeed
-		})
-	}
-	fmt.Println()
-	if MultiPort() {
-		color.New(color.FgGreen).Printf("Speed test completed (Xray): %d clean IP:Port pairs found\n\n", len(results))
-	} else {
-		color.New(color.FgGreen).Printf("Speed test completed (Xray): %d clean IPs found\n\n", len(results))
-	}
-	return results
+	return runSpeedPhase(stopCh, pingResults, xrayTestNum, header, "Speed test completed (Xray)", xraySpeedProbe)
 }
