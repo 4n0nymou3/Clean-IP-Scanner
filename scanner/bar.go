@@ -20,6 +20,10 @@ func (b *Bar) grow(num int, myStrVal string) {
 	b.bar.Set("MyStr", myStrVal).Add(num)
 }
 
+func (b *Bar) setTotal(total int) {
+	b.bar.SetTotal(int64(total))
+}
+
 func (b *Bar) done() {
 	b.bar.Finish()
 }
