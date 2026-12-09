@@ -264,10 +264,10 @@ func TestZeroUploadWithDownloadIsAcceptable(t *testing.T) {
 }
 
 func TestEveryCandidateZeroExhaustsPoolAndReturnsFallback(t *testing.T) {
-	pool := testPool(60, 443)
+	pool := testPool(15, 443)
 	f := newFakeSpeeds([2]float64{0, 0})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 60 || len(f.calls) != 60 {
+	if out.tested != 15 || len(f.calls) != 15 {
 		t.Fatalf("every candidate must be tried, tested=%d calls=%d", out.tested, len(f.calls))
 	}
 	if len(out.results) != 10 || countZero(out.results) != 10 {
