@@ -247,7 +247,7 @@ func normalSpeedProbe(pr PingResult) (float64, float64) {
 	return download, upload
 }
 
-func SpeedTest(stopCh <-chan struct{}, pingResults []PingResult) []IPResult {
+func SpeedTest(stopCh <-chan struct{}, pingResults []PingResult) SpeedReport {
 	header := func(number, candidates int) string {
 		return fmt.Sprintf("Start download & upload speed test (Minimum speed: %.2f MB/s, Number: %d, Candidates: %d)", minSpeed, number, candidates)
 	}
