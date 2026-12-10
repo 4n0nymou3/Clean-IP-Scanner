@@ -9,7 +9,6 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,12 +39,6 @@ const (
 	scanCompleted scanEnd = iota
 	scanStoppedByUser
 	scanEndedEarly
-)
-
-const (
-	phasePing int32 = iota
-	phaseSpeed
-	phaseFinished
 )
 
 func scanEndFor(reason scanner.StopReason) scanEnd {
@@ -318,39 +311,13 @@ func main() {
 
 	time.Sleep(500 * time.Millisecond)
 
-	stopPingCh := make(chan struct{})
-	stopSpeedCh := make(chan struct{})
-	scanPhase := phasePing
-
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	go func() {
-		for {
-			<-sigChan
-			fmt.Println()
-			switch atomic.LoadInt32(&scanPhase) {
-			case phasePing:
-				color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping ping phase and proceeding to speed test with IPs found so far...")
-				select {
-				case <-stopPingCh:
-				default:
-					close(stopPingCh)
-				}
-			case phaseSpeed:
-				color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping speed test and collecting results...")
-				signal.Reset(os.Interrupt)
-				select {
-				case <-stopSpeedCh:
-				default:
-					close(stopSpeedCh)
-				}
-				return
-			default:
-				color.New(color.FgYellow, color.Bold).Println("The search has already finished. Saving results...")
-			}
-		}
-	}()
+	interrupts := newInterruptController(func() { signal.Reset(os.Interrupt, syscall.SIGTERM) })
+	stopPingCh := interrupts.pingStop()
+	stopSpeedCh := interrupts.speedStop()
+	go interrupts.listen(sigChan)
 
 	startTime := time.Now()
 
@@ -359,7 +326,7 @@ func main() {
 
 	if skipPingPhase {
 		color.New(color.FgCyan).Printf("Resuming at speed test phase with %d responsive %s...\n\n", len(existingPRs), unit)
-		atomic.StoreInt32(&scanPhase, phaseSpeed)
+		interrupts.beginSpeed()
 		pingResults = existingPRs
 	} else {
 		ipRanges := config.GetCloudflareRanges()
@@ -397,14 +364,8 @@ func main() {
 			newPingResults = scanner.PingIPsViaXray(stopPingCh, scanIPs, workers, cp, existingPRs)
 		}
 
-		atomic.StoreInt32(&scanPhase, phaseSpeed)
+		pingWasStopped = interrupts.beginSpeed()
 		pingResults = append(existingPRs, newPingResults...)
-
-		select {
-		case <-stopPingCh:
-			pingWasStopped = true
-		default:
-		}
 
 		if pingWasStopped && len(pingResults) == 0 {
 			elapsed := time.Since(startTime)
@@ -438,15 +399,13 @@ func main() {
 	}
 
 	fmt.Println()
-	atomic.StoreInt32(&scanPhase, phaseSpeed)
-
 	var report scanner.SpeedReport
 	if mode == 1 {
 		report = scanner.SpeedTest(stopSpeedCh, pingResults)
 	} else {
 		report = scanner.SpeedTestViaXray(stopSpeedCh, pingResults)
 	}
-	atomic.StoreInt32(&scanPhase, phaseFinished)
+	interrupts.finish()
 
 	elapsed := time.Since(startTime)
 
