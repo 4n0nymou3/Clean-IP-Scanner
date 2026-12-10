@@ -20,84 +20,86 @@ type rankedSpeedResult struct {
 	order  int
 }
 
-type searchStopReason int
+type StopReason int
 
 const (
-	stopTargetReached searchStopReason = iota
-	stopPoolExhausted
-	stopEarlyUnproductive
-	stopInterrupted
+	StopTargetReached StopReason = iota
+	StopPoolExhausted
+	StopSustainedFailure
+	StopLowSuccessRate
+	StopInterrupted
 )
 
-const (
-	earlyStopMinStreak   = 20
-	earlyStopMaxStreak   = 60
-	earlyStopWindow      = 40
-	earlyStopMinYield    = 2
-	earlyStopSignificant = 0.05
-)
-
-type speedSearchOutcome struct {
-	results    []IPResult
-	tested     int
-	acceptable int
-	reason     searchStopReason
+func (r StopReason) Interrupted() bool {
+	return r == StopInterrupted
 }
 
-type failureTracker struct {
-	recent []bool
+func (r StopReason) AutomaticEarlyStop() bool {
+	return r == StopSustainedFailure || r == StopLowSuccessRate
+}
+
+func (r StopReason) CompletesScan() bool {
+	return r == StopTargetReached || r == StopPoolExhausted
+}
+
+const (
+	failureCreditBase       = 20
+	failureCreditPerSuccess = 10
+	failureCreditCap        = 40
+)
+
+type SpeedReport struct {
+	Results       []IPResult
+	Reason        StopReason
+	Candidates    int
+	Tested        int
+	Acceptable    int
+	Fallback      int
+	FailureStreak int
+}
+
+func (r SpeedReport) Untested() int {
+	return r.Candidates - r.Tested
+}
+
+type failureBudget struct {
+	credit int
 	streak int
 }
 
-func (f *failureTracker) record(acceptable bool) {
-	f.recent = append(f.recent, acceptable)
-	if len(f.recent) > earlyStopWindow {
-		f.recent = f.recent[1:]
-	}
+func newFailureBudget() failureBudget {
+	return failureBudget{credit: failureCreditBase}
+}
+
+func (b *failureBudget) record(acceptable bool) {
 	if acceptable {
-		f.streak = 0
-	} else {
-		f.streak++
-	}
-}
-
-func (f *failureTracker) recentSuccesses() int {
-	n := 0
-	for _, ok := range f.recent {
-		if ok {
-			n++
+		b.streak = 0
+		b.credit += failureCreditPerSuccess
+		if b.credit > failureCreditCap {
+			b.credit = failureCreditCap
 		}
+		return
 	}
-	return n
+	b.streak++
+	b.credit--
 }
 
-func (f *failureTracker) requiredStreak() int {
-	successes := f.recentSuccesses()
-	if successes == 0 {
-		return earlyStopMinStreak
-	}
-	rate := float64(successes) / float64(len(f.recent))
-	if rate >= 1 {
-		return earlyStopMinStreak
-	}
-	needed := int(math.Ceil(math.Log(earlyStopSignificant) / math.Log(1-rate)))
-	if needed < earlyStopMinStreak {
-		return earlyStopMinStreak
-	}
-	if needed > earlyStopMaxStreak {
-		return earlyStopMaxStreak
-	}
-	return needed
+func (b failureBudget) exhausted() bool {
+	return b.credit <= 0
 }
 
-func (f *failureTracker) unproductive() bool {
-	if f.streak == 0 {
-		return false
+func (b failureBudget) reason() StopReason {
+	if b.streak >= failureCreditBase {
+		return StopSustainedFailure
 	}
-	if f.streak >= f.requiredStreak() {
-		return true
+	return StopLowSuccessRate
+}
+
+func sanitizeSpeed(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return 0
 	}
-	return len(f.recent) >= earlyStopWindow && f.recentSuccesses() < earlyStopMinYield
+	return v
 }
 
 func FormatSpeedMB(bytesPerSec float64) string {
@@ -145,19 +147,15 @@ func stopRequested(stopCh <-chan struct{}) bool {
 	}
 }
 
-func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target int, probe speedProbe, progress func(tested, acceptable int)) speedSearchOutcome {
+func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target int, probe speedProbe, progress func(tested, acceptable int)) SpeedReport {
 	var acceptable, fallback []rankedSpeedResult
 	tested := 0
-	reason := stopPoolExhausted
-	var tracker failureTracker
+	reason := StopPoolExhausted
+	budget := newFailureBudget()
 
 	for i, pr := range candidates {
-		if len(acceptable) >= target {
-			reason = stopTargetReached
-			break
-		}
 		if stopRequested(stopCh) {
-			reason = stopInterrupted
+			reason = StopInterrupted
 			break
 		}
 		download, upload := probe(pr)
@@ -169,29 +167,32 @@ func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target
 			Received:      pr.Received,
 			LossRate:      pr.GetLossRate(),
 			Delay:         int(pr.Delay.Milliseconds()),
-			DownloadSpeed: download,
-			UploadSpeed:   upload,
+			DownloadSpeed: sanitizeSpeed(download),
+			UploadSpeed:   sanitizeSpeed(upload),
 		}
-		if res.BothSpeedsZero() {
-			if len(fallback) < target {
-				fallback = append(fallback, rankedSpeedResult{result: res, order: i})
-			}
-		} else {
+		usable := !res.BothSpeedsZero()
+		if usable {
 			acceptable = append(acceptable, rankedSpeedResult{result: res, order: i})
+		} else if len(fallback) < target {
+			fallback = append(fallback, rankedSpeedResult{result: res, order: i})
 		}
-		tracker.record(!res.BothSpeedsZero())
+		budget.record(usable)
 		if progress != nil {
 			progress(tested, len(acceptable))
 		}
-		if len(acceptable) >= target {
-			reason = stopTargetReached
+		if stopRequested(stopCh) {
+			reason = StopInterrupted
 			break
 		}
-		if i < len(candidates)-1 && tracker.unproductive() {
-			reason = stopEarlyUnproductive
-			if stopRequested(stopCh) {
-				reason = stopInterrupted
-			}
+		if len(acceptable) >= target {
+			reason = StopTargetReached
+			break
+		}
+		if i == len(candidates)-1 {
+			break
+		}
+		if budget.exhausted() {
+			reason = budget.reason()
 			break
 		}
 	}
@@ -216,10 +217,36 @@ func adaptiveSpeedSearch(stopCh <-chan struct{}, candidates []PingResult, target
 		results = append(results, e.result)
 	}
 
-	return speedSearchOutcome{results: results, tested: tested, acceptable: len(acceptable), reason: reason}
+	fallbackShown := 0
+	for _, r := range results {
+		if r.BothSpeedsZero() {
+			fallbackShown++
+		}
+	}
+
+	return SpeedReport{
+		Results:       results,
+		Reason:        reason,
+		Candidates:    len(candidates),
+		Tested:        tested,
+		Acceptable:    len(acceptable),
+		Fallback:      fallbackShown,
+		FailureStreak: budget.streak,
+	}
 }
 
-func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int, header speedHeader, completed string, probe speedProbe) []IPResult {
+func progressTotal(tested, acceptable, target, candidates int) int {
+	missing := target - acceptable
+	if remaining := candidates - tested; missing > remaining {
+		missing = remaining
+	}
+	if missing < 0 {
+		missing = 0
+	}
+	return tested + missing
+}
+
+func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int, header speedHeader, completed string, probe speedProbe) SpeedReport {
 	candidates := orderedSpeedCandidates(pingResults)
 	number := target
 	if len(candidates) < number {
@@ -232,54 +259,42 @@ func runSpeedPhase(stopCh <-chan struct{}, pingResults []PingResult, target int,
 
 	bar := newBar(number, barPadding, "")
 
-	outcome := adaptiveSpeedSearch(stopCh, candidates, target, probe, func(tested, acceptable int) {
-		missing := target - acceptable
-		if remaining := len(candidates) - tested; missing > remaining {
-			missing = remaining
-		}
-		bar.setTotal(tested + missing)
+	report := adaptiveSpeedSearch(stopCh, candidates, target, probe, func(tested, acceptable int) {
+		bar.setTotal(progressTotal(tested, acceptable, target, len(candidates)))
 		bar.grow(1, "")
 	})
 
-	if outcome.reason == stopEarlyUnproductive {
-		bar.setTotal(outcome.tested)
+	if report.Reason.AutomaticEarlyStop() {
+		bar.setTotal(report.Tested)
 	}
 	bar.done()
-
-	results := outcome.results
-	fallbackShown := 0
-	for _, r := range results {
-		if r.BothSpeedsZero() {
-			fallbackShown++
-		}
-	}
 
 	unit := "IPs"
 	if MultiPort() {
 		unit = "IP:Port pairs"
 	}
 
-	untested := len(candidates) - outcome.tested
-
 	fmt.Println()
-	color.New(color.FgGreen).Printf("%s: %d clean %s found\n", completed, len(results), unit)
-	if outcome.tested > 0 {
-		color.New(color.FgCyan).Printf("Tested %d of %d candidates, %d with measurable speed\n", outcome.tested, len(candidates), outcome.acceptable)
+	color.New(color.FgGreen).Printf("%s: %d clean %s found\n", completed, len(report.Results), unit)
+	if report.Tested > 0 {
+		color.New(color.FgCyan).Printf("Tested %d of %d candidates, %d with measurable speed, %d not tested\n", report.Tested, report.Candidates, report.Acceptable, report.Untested())
 	}
-	switch outcome.reason {
-	case stopTargetReached:
+	if report.Fallback > 0 {
+		color.New(color.FgYellow).Printf("%d result(s) with both speeds at 0.00 MB/s kept as fallback\n", report.Fallback)
+	}
+	switch report.Reason {
+	case StopTargetReached:
 		color.New(color.FgCyan).Printf("Search ended: %d results with measurable speed found\n", target)
-	case stopPoolExhausted:
-		color.New(color.FgCyan).Println("Search ended: all available candidates were tested")
-	case stopEarlyUnproductive:
-		color.New(color.FgYellow).Printf("Search stopped early: recent speed tests were consistently 0.00 MB/s. %d untested candidate(s) were skipped, not judged unusable\n", untested)
-	case stopInterrupted:
+	case StopPoolExhausted:
+		color.New(color.FgCyan).Printf("Search ended: all %d candidates were tested\n", report.Candidates)
+	case StopSustainedFailure:
+		color.New(color.FgYellow).Printf("Search stopped early: the last %d tests in a row had both speeds at 0.00 MB/s\n", report.FailureStreak)
+	case StopLowSuccessRate:
+		color.New(color.FgYellow).Printf("Search stopped early: success rate too low (%d of %d tests had measurable speed)\n", report.Acceptable, report.Tested)
+	case StopInterrupted:
 		color.New(color.FgYellow).Println("Search stopped by user (Ctrl+C), completed results were kept")
 	}
-	if fallbackShown > 0 {
-		color.New(color.FgYellow).Printf("%d result(s) with both speeds at 0.00 MB/s kept as fallback\n", fallbackShown)
-	}
 	fmt.Println()
 
-	return results
+	return report
 }
