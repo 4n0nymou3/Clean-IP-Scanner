@@ -34,13 +34,41 @@ func formatDuration(d time.Duration) string {
 
 const statsBoxWidth = 49
 
-func printScanStats(elapsed time.Duration, interrupted bool) {
+type scanEnd int
+
+const (
+	scanCompleted scanEnd = iota
+	scanStoppedByUser
+	scanEndedEarly
+)
+
+const (
+	phasePing int32 = iota
+	phaseSpeed
+	phaseFinished
+)
+
+func scanEndFor(reason scanner.StopReason) scanEnd {
+	switch {
+	case reason.Interrupted():
+		return scanStoppedByUser
+	case reason.AutomaticEarlyStop():
+		return scanEndedEarly
+	default:
+		return scanCompleted
+	}
+}
+
+func printScanStats(elapsed time.Duration, end scanEnd) {
 	fmt.Println()
 	cyan := color.New(color.FgCyan, color.Bold)
 	cyan.Println(strings.Repeat("=", statsBoxWidth))
-	if interrupted {
+	switch end {
+	case scanStoppedByUser:
 		color.New(color.FgYellow, color.Bold).Println(utils.CenterText(statsBoxWidth, "Scan stopped by user"))
-	} else {
+	case scanEndedEarly:
+		color.New(color.FgYellow, color.Bold).Println(utils.CenterText(statsBoxWidth, "Scan ended early"))
+	default:
 		cyan.Println(utils.CenterText(statsBoxWidth, "Scan completed successfully!"))
 	}
 	cyan.Println(strings.Repeat("=", statsBoxWidth))
@@ -292,7 +320,7 @@ func main() {
 
 	stopPingCh := make(chan struct{})
 	stopSpeedCh := make(chan struct{})
-	inSpeedPhase := int32(0)
+	scanPhase := phasePing
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
@@ -301,14 +329,15 @@ func main() {
 		for {
 			<-sigChan
 			fmt.Println()
-			if atomic.LoadInt32(&inSpeedPhase) == 0 {
+			switch atomic.LoadInt32(&scanPhase) {
+			case phasePing:
 				color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping ping phase and proceeding to speed test with IPs found so far...")
 				select {
 				case <-stopPingCh:
 				default:
 					close(stopPingCh)
 				}
-			} else {
+			case phaseSpeed:
 				color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping speed test and collecting results...")
 				signal.Reset(os.Interrupt)
 				select {
@@ -317,6 +346,8 @@ func main() {
 					close(stopSpeedCh)
 				}
 				return
+			default:
+				color.New(color.FgYellow, color.Bold).Println("The search has already finished. Saving results...")
 			}
 		}
 	}()
@@ -328,6 +359,7 @@ func main() {
 
 	if skipPingPhase {
 		color.New(color.FgCyan).Printf("Resuming at speed test phase with %d responsive %s...\n\n", len(existingPRs), unit)
+		atomic.StoreInt32(&scanPhase, phaseSpeed)
 		pingResults = existingPRs
 	} else {
 		ipRanges := config.GetCloudflareRanges()
@@ -365,6 +397,7 @@ func main() {
 			newPingResults = scanner.PingIPsViaXray(stopPingCh, scanIPs, workers, cp, existingPRs)
 		}
 
+		atomic.StoreInt32(&scanPhase, phaseSpeed)
 		pingResults = append(existingPRs, newPingResults...)
 
 		select {
@@ -380,7 +413,7 @@ func main() {
 				cp.SetPingResults(pingResults)
 				cp.Save()
 			}
-			printScanStats(elapsed, true)
+			printScanStats(elapsed, scanStoppedByUser)
 			return
 		}
 
@@ -390,7 +423,7 @@ func main() {
 			color.New(color.FgYellow).Println("Try running again. Network conditions may vary.")
 			elapsed := time.Since(startTime)
 			scanner.DeleteCheckpoint()
-			printScanStats(elapsed, false)
+			printScanStats(elapsed, scanCompleted)
 			return
 		}
 
@@ -405,27 +438,23 @@ func main() {
 	}
 
 	fmt.Println()
-	atomic.StoreInt32(&inSpeedPhase, 1)
+	atomic.StoreInt32(&scanPhase, phaseSpeed)
 
-	var results []scanner.IPResult
+	var report scanner.SpeedReport
 	if mode == 1 {
-		results = scanner.SpeedTest(stopSpeedCh, pingResults)
+		report = scanner.SpeedTest(stopSpeedCh, pingResults)
 	} else {
-		results = scanner.SpeedTestViaXray(stopSpeedCh, pingResults)
+		report = scanner.SpeedTestViaXray(stopSpeedCh, pingResults)
 	}
+	atomic.StoreInt32(&scanPhase, phaseFinished)
 
 	elapsed := time.Since(startTime)
 
-	interrupted := false
-	select {
-	case <-stopSpeedCh:
-		interrupted = true
-	default:
-	}
+	results := report.Results
+	interrupted := report.Reason.Interrupted()
+	end := scanEndFor(report.Reason)
 
-	if !interrupted && cp != nil {
-		cp.MarkCompleted()
-	}
+	cp.RecordSpeedOutcome(report.Reason)
 
 	if len(results) == 0 {
 		red := color.New(color.FgRed, color.Bold)
@@ -436,7 +465,7 @@ func main() {
 			fmt.Println()
 			color.New(color.FgYellow).Println("Try running again at a different time.")
 		}
-		printScanStats(elapsed, interrupted)
+		printScanStats(elapsed, end)
 		return
 	}
 
@@ -477,5 +506,9 @@ func main() {
 		color.New(color.FgYellow).Println("Results were not copied to the Android Downloads folder because one or both result files could not be saved.")
 	}
 
-	printScanStats(elapsed, interrupted)
+	if cp != nil && report.Reason.AutomaticEarlyStop() {
+		color.New(color.FgYellow).Println("Progress was kept. Choose Resume on the next run to try the same responsive IPs again.")
+	}
+
+	printScanStats(elapsed, end)
 }
