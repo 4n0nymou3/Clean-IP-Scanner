@@ -167,6 +167,13 @@ func (c *Checkpoint) MarkCompleted() {
 	c.save()
 }
 
+func (c *Checkpoint) RecordSpeedOutcome(reason StopReason) {
+	if c == nil || !reason.CompletesScan() {
+		return
+	}
+	c.MarkCompleted()
+}
+
 func LoadCheckpoint() *Checkpoint {
 	data, err := os.ReadFile(checkpointFile)
 	if err != nil {
