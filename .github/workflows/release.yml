@@ -222,7 +222,10 @@ jobs:
             - If not enough replacements exist, the tested zero-speed IPs are kept as fallback results and are never lost; untested candidates are never shown as `0.00 MB/s`
             - Works the same in Normal and Xray modes, with single or multiple ports, and no IP:Port pair is tested twice
             - Ctrl+C during the speed test keeps every completed result
-            - The replacement search now stops early when speed tests keep returning `0.00 MB/s` for both download and upload, instead of testing the whole candidate list; completed results are always kept and untested IPs are not treated as unusable
+            - The replacement search now stops early when speed tests keep returning `0.00 MB/s` for both download and upload, using a simple failure-credit rule (20 credits, -1 per failed test, +10 per successful one, capped at 40) instead of testing the whole candidate list; completed results are always kept and untested IPs are not treated as unusable
+            - The terminal now states exactly why the search ended: target reached, all candidates tested, sustained failures, low success rate, or manual stop
+            - Ctrl+C always takes priority when the search decides how to end, and the completed result of the test in progress is kept
+            - A scan that ended through the automatic early stop stays resumable, so the same responsive IPs can be speed-tested again later without repeating the latency scan
             - README corrected to describe the real behavior, including that the Xray-mode speed test connects directly to each candidate IP
             
             ### Xray Mode Configuration
