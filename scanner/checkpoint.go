@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -44,8 +45,22 @@ type Checkpoint struct {
 	SavedAt       string          `json:"saved_at"`
 }
 
-var asyncSaveMu sync.Mutex
-var asyncSaveRunning bool
+type pendingCheckpoint struct {
+	snapshot Checkpoint
+	seq      uint64
+}
+
+var (
+	checkpointWriteMu      sync.Mutex
+	checkpointCommittedSeq uint64
+	checkpointNextSeq      uint64
+	asyncSaveMu            sync.Mutex
+	asyncSaveIdle          = sync.NewCond(&asyncSaveMu)
+	asyncSaveRunning       bool
+	asyncSavePending       *pendingCheckpoint
+	checkpointBeforeCommit func(seq uint64)
+	writeCheckpointTemp    = writeSyncedFile
+)
 
 func NewCheckpoint(mode, workers int, ports []int, totalIPs int, seed int64) *Checkpoint {
 	cp := &Checkpoint{
@@ -119,17 +134,55 @@ func (c *Checkpoint) GetPingResults() []PingResult {
 	return results
 }
 
-func (c *Checkpoint) save() error {
-	c.SavedAt = time.Now().Format("2006-01-02 15:04:05")
-	data, err := json.MarshalIndent(c, "", "  ")
+func writeSyncedFile(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func takeCheckpointSnapshot(c *Checkpoint) pendingCheckpoint {
+	return pendingCheckpoint{snapshot: *c, seq: atomic.AddUint64(&checkpointNextSeq, 1)}
+}
+
+func commitCheckpoint(p pendingCheckpoint) error {
+	if hook := checkpointBeforeCommit; hook != nil {
+		hook(p.seq)
+	}
+	checkpointWriteMu.Lock()
+	defer checkpointWriteMu.Unlock()
+	if p.seq < checkpointCommittedSeq {
+		return nil
+	}
+	p.snapshot.SavedAt = time.Now().Format("2006-01-02 15:04:05")
+	data, err := json.MarshalIndent(&p.snapshot, "", "  ")
 	if err != nil {
 		return err
 	}
 	tmpPath := checkpointFile + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0644); err != nil {
+	if err := writeCheckpointTemp(tmpPath, data); err != nil {
+		os.Remove(tmpPath)
 		return err
 	}
-	return os.Rename(tmpPath, checkpointFile)
+	if err := os.Rename(tmpPath, checkpointFile); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	checkpointCommittedSeq = p.seq
+	return nil
+}
+
+func (c *Checkpoint) save() error {
+	return commitCheckpoint(takeCheckpointSnapshot(c))
 }
 
 func (c *Checkpoint) Save() {
@@ -137,21 +190,40 @@ func (c *Checkpoint) Save() {
 }
 
 func (c *Checkpoint) SaveAsync() {
+	p := takeCheckpointSnapshot(c)
 	asyncSaveMu.Lock()
+	asyncSavePending = &p
 	if asyncSaveRunning {
 		asyncSaveMu.Unlock()
 		return
 	}
 	asyncSaveRunning = true
-	snapshot := *c
 	asyncSaveMu.Unlock()
+	go drainAsyncSaves()
+}
 
-	go func() {
-		snapshot.save()
+func drainAsyncSaves() {
+	for {
 		asyncSaveMu.Lock()
-		asyncSaveRunning = false
+		p := asyncSavePending
+		asyncSavePending = nil
+		if p == nil {
+			asyncSaveRunning = false
+			asyncSaveIdle.Broadcast()
+			asyncSaveMu.Unlock()
+			return
+		}
 		asyncSaveMu.Unlock()
-	}()
+		commitCheckpoint(*p)
+	}
+}
+
+func waitForPendingCheckpointSaves() {
+	asyncSaveMu.Lock()
+	for asyncSaveRunning {
+		asyncSaveIdle.Wait()
+	}
+	asyncSaveMu.Unlock()
 }
 
 func (c *Checkpoint) MarkPingDone(allPingResults []PingResult) {
@@ -190,6 +262,9 @@ func LoadCheckpoint() *Checkpoint {
 }
 
 func DeleteCheckpoint() {
+	waitForPendingCheckpointSaves()
+	checkpointWriteMu.Lock()
+	defer checkpointWriteMu.Unlock()
 	os.Remove(checkpointFile)
 	os.Remove(checkpointFile + ".tmp")
 }
