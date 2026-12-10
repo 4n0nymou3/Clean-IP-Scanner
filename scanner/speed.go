@@ -50,13 +50,13 @@ type uploadReader struct {
 func newUploadReader(total int64, timeout time.Duration) *uploadReader {
 	now := time.Now()
 	return &uploadReader{
-		total:     total,
-		remaining: total,
-		timeStart: now,
-		timeSlice: timeout / 100,
+		total:       total,
+		remaining:   total,
+		timeStart:   now,
+		timeSlice:   timeout / 100,
 		timeCounter: 1,
-		deadline:  now.Add(timeout),
-		e:         ewma.NewMovingAverage(),
+		deadline:    now.Add(timeout),
+		e:           ewma.NewMovingAverage(),
 	}
 }
 
@@ -181,7 +181,7 @@ func downloadHandler(ip *net.IPAddr, port int) float64 {
 		contentRead += int64(n)
 		if readErr != nil {
 			if readErr == io.EOF {
-				lastSlice := timeStart.Add(timeSlice * time.Duration(timeCounter - 1))
+				lastSlice := timeStart.Add(timeSlice * time.Duration(timeCounter-1))
 				now := time.Now()
 				elapsed := float64(now.Sub(lastSlice))
 				sliceDuration := float64(timeSlice)
