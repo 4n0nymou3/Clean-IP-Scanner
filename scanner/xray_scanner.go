@@ -1292,7 +1292,7 @@ func xraySpeedProbe(pr PingResult) (float64, float64) {
 	return downloadMBps * 1024 * 1024, uploadMBps * 1024 * 1024
 }
 
-func SpeedTestViaXray(stopCh <-chan struct{}, pingResults []PingResult) []IPResult {
+func SpeedTestViaXray(stopCh <-chan struct{}, pingResults []PingResult) SpeedReport {
 	header := func(number, candidates int) string {
 		return fmt.Sprintf("Start download & upload speed test (Xray mode, Number: %d, Candidates: %d)", number, candidates)
 	}
