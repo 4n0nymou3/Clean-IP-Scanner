@@ -191,11 +191,11 @@ func TestAllInitialCandidatesAcceptableNoExtraTests(t *testing.T) {
 	pool := testPool(50, 443)
 	f := newFakeSpeeds([2]float64{1, 0.5})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if len(f.calls) != 10 || out.tested != 10 {
-		t.Fatalf("expected exactly 10 candidates tested, got calls=%d tested=%d", len(f.calls), out.tested)
+	if len(f.calls) != 10 || out.Tested != 10 {
+		t.Fatalf("expected exactly 10 candidates tested, got calls=%d tested=%d", len(f.calls), out.Tested)
 	}
-	if len(out.results) != 10 || countZero(out.results) != 0 {
-		t.Fatalf("expected 10 acceptable results, got %d (zero=%d)", len(out.results), countZero(out.results))
+	if len(out.Results) != 10 || countZero(out.Results) != 0 {
+		t.Fatalf("expected 10 acceptable results, got %d (zero=%d)", len(out.Results), countZero(out.Results))
 	}
 	assertNoDuplicates(t, f.calls)
 }
@@ -207,14 +207,14 @@ func TestDoubleZeroReplacedBySubsequentCandidates(t *testing.T) {
 		f.set(pool[i], 0, 0)
 	}
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 13 {
-		t.Fatalf("expected 13 candidates tested, got %d", out.tested)
+	if out.Tested != 13 {
+		t.Fatalf("expected 13 candidates tested, got %d", out.Tested)
 	}
-	if len(out.results) != 10 || countZero(out.results) != 0 {
-		t.Fatalf("expected 10 acceptable results, got %d with %d zero", len(out.results), countZero(out.results))
+	if len(out.Results) != 10 || countZero(out.Results) != 0 {
+		t.Fatalf("expected 10 acceptable results, got %d with %d zero", len(out.Results), countZero(out.Results))
 	}
 	got := map[string]bool{}
-	for _, k := range resultKeys(out.results) {
+	for _, k := range resultKeys(out.Results) {
 		got[k] = true
 	}
 	for _, i := range []int{2, 5, 7} {
@@ -237,11 +237,11 @@ func TestReplacementThatIsAlsoDoubleZeroDoesNotDisplace(t *testing.T) {
 		f.set(pool[i], 0, 0)
 	}
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 14 {
-		t.Fatalf("expected 14 candidates tested, got %d", out.tested)
+	if out.Tested != 14 {
+		t.Fatalf("expected 14 candidates tested, got %d", out.Tested)
 	}
-	if len(out.results) != 10 || countZero(out.results) != 0 {
-		t.Fatalf("expected 10 acceptable results, got %d with %d zero", len(out.results), countZero(out.results))
+	if len(out.Results) != 10 || countZero(out.Results) != 0 {
+		t.Fatalf("expected 10 acceptable results, got %d with %d zero", len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -249,8 +249,8 @@ func TestZeroDownloadWithUploadIsAcceptable(t *testing.T) {
 	pool := testPool(30, 443)
 	f := newFakeSpeeds([2]float64{0, 0.8})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 10 || len(out.results) != 10 || countZero(out.results) != 0 {
-		t.Fatalf("zero download with non-zero upload must be accepted: tested=%d results=%d zero=%d", out.tested, len(out.results), countZero(out.results))
+	if out.Tested != 10 || len(out.Results) != 10 || countZero(out.Results) != 0 {
+		t.Fatalf("zero download with non-zero upload must be accepted: tested=%d results=%d zero=%d", out.Tested, len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -258,8 +258,8 @@ func TestZeroUploadWithDownloadIsAcceptable(t *testing.T) {
 	pool := testPool(30, 443)
 	f := newFakeSpeeds([2]float64{0.8, 0})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 10 || len(out.results) != 10 || countZero(out.results) != 0 {
-		t.Fatalf("non-zero download with zero upload must be accepted: tested=%d results=%d zero=%d", out.tested, len(out.results), countZero(out.results))
+	if out.Tested != 10 || len(out.Results) != 10 || countZero(out.Results) != 0 {
+		t.Fatalf("non-zero download with zero upload must be accepted: tested=%d results=%d zero=%d", out.Tested, len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -267,13 +267,13 @@ func TestEveryCandidateZeroExhaustsPoolAndReturnsFallback(t *testing.T) {
 	pool := testPool(15, 443)
 	f := newFakeSpeeds([2]float64{0, 0})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 15 || len(f.calls) != 15 {
-		t.Fatalf("every candidate must be tried, tested=%d calls=%d", out.tested, len(f.calls))
+	if out.Tested != 15 || len(f.calls) != 15 {
+		t.Fatalf("every candidate must be tried, tested=%d calls=%d", out.Tested, len(f.calls))
 	}
-	if len(out.results) != 10 || countZero(out.results) != 10 {
-		t.Fatalf("expected 10 fallback results, got %d (zero=%d)", len(out.results), countZero(out.results))
+	if len(out.Results) != 10 || countZero(out.Results) != 10 {
+		t.Fatalf("expected 10 fallback results, got %d (zero=%d)", len(out.Results), countZero(out.Results))
 	}
-	for i, r := range out.results {
+	for i, r := range out.Results {
 		if keyOf(PingResult{IP: r.IP, Port: r.Port}) != keyOf(pool[i]) {
 			t.Fatalf("fallback %d must keep original candidate priority", i)
 		}
@@ -286,10 +286,10 @@ func TestFewerThanTenCandidatesAllZeroAreAllKept(t *testing.T) {
 		pool := testPool(n, 443)
 		f := newFakeSpeeds([2]float64{0, 0})
 		out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-		if len(out.results) != n || out.tested != n {
-			t.Fatalf("n=%d: expected %d results, got %d (tested %d)", n, n, len(out.results), out.tested)
+		if len(out.Results) != n || out.Tested != n {
+			t.Fatalf("n=%d: expected %d results, got %d (tested %d)", n, n, len(out.Results), out.Tested)
 		}
-		for i, r := range out.results {
+		for i, r := range out.Results {
 			if keyOf(PingResult{IP: r.IP, Port: r.Port}) != keyOf(pool[i]) {
 				t.Fatalf("n=%d: result %d out of order", n, i)
 			}
@@ -309,16 +309,16 @@ func TestMixedResultsWhenTooFewAcceptableExist(t *testing.T) {
 	f.set(pool[14], 3, 3)
 	f.set(pool[22], 0, 0.7)
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 30 {
-		t.Fatalf("pool must be exhausted, tested=%d", out.tested)
+	if out.Tested != 30 {
+		t.Fatalf("pool must be exhausted, tested=%d", out.Tested)
 	}
-	if len(out.results) != 10 {
-		t.Fatalf("expected 10 results, got %d", len(out.results))
+	if len(out.Results) != 10 {
+		t.Fatalf("expected 10 results, got %d", len(out.Results))
 	}
-	if countZero(out.results) != 3 || out.acceptable != 7 {
-		t.Fatalf("expected 7 acceptable + 3 fallback, got acceptable=%d zero=%d", out.acceptable, countZero(out.results))
+	if countZero(out.Results) != 3 || out.Acceptable != 7 {
+		t.Fatalf("expected 7 acceptable + 3 fallback, got acceptable=%d zero=%d", out.Acceptable, countZero(out.Results))
 	}
-	for i, r := range out.results {
+	for i, r := range out.Results {
 		if i < 7 && r.BothSpeedsZero() {
 			t.Fatalf("fallback entry at position %d ranks above an acceptable one", i)
 		}
@@ -327,7 +327,7 @@ func TestMixedResultsWhenTooFewAcceptableExist(t *testing.T) {
 		}
 	}
 	wantFallback := []string{keyOf(pool[5]), keyOf(pool[6]), keyOf(pool[7])}
-	keys := resultKeys(out.results)
+	keys := resultKeys(out.Results)
 	for i, w := range wantFallback {
 		if keys[7+i] != w {
 			t.Fatalf("fallback %d = %s, want %s (original priority)", i, keys[7+i], w)
@@ -341,11 +341,11 @@ func TestTinyPositiveSpeedCountsAsZero(t *testing.T) {
 	f.set(pool[3], 0.004, 0.003)
 	f.set(pool[6], 1.0/1024/1024, 0)
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if out.tested != 12 {
-		t.Fatalf("candidates showing 0.00/0.00 must be replaced, tested=%d", out.tested)
+	if out.Tested != 12 {
+		t.Fatalf("candidates showing 0.00/0.00 must be replaced, tested=%d", out.Tested)
 	}
-	if countZero(out.results) != 0 || len(out.results) != 10 {
-		t.Fatalf("expected 10 acceptable results, got %d (zero=%d)", len(out.results), countZero(out.results))
+	if countZero(out.Results) != 0 || len(out.Results) != 10 {
+		t.Fatalf("expected 10 acceptable results, got %d (zero=%d)", len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -353,10 +353,10 @@ func TestTinyPositiveSpeedStillUsedAsFallback(t *testing.T) {
 	pool := testPool(3, 443)
 	f := newFakeSpeeds([2]float64{0.001, 0.002})
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	if len(out.results) != 3 || countZero(out.results) != 3 {
-		t.Fatalf("tiny-speed results must be kept as fallback, got %d (zero=%d)", len(out.results), countZero(out.results))
+	if len(out.Results) != 3 || countZero(out.Results) != 3 {
+		t.Fatalf("tiny-speed results must be kept as fallback, got %d (zero=%d)", len(out.Results), countZero(out.Results))
 	}
-	for _, r := range out.results {
+	for _, r := range out.Results {
 		if r.DownloadSpeed == 0 {
 			t.Fatalf("actual measurement must be preserved, not rewritten to zero")
 		}
@@ -373,17 +373,17 @@ func TestRankingKeepsCombinedSpeedOrderAndCandidateOrderOnTies(t *testing.T) {
 	f.set(pool[4], 0, 0)
 	f.set(pool[5], 4, 4)
 	out := adaptiveSpeedSearch(nil, pool, 10, f.probe, nil)
-	for i := 1; i < out.acceptable; i++ {
-		prev := out.results[i-1].DownloadSpeed + out.results[i-1].UploadSpeed
-		cur := out.results[i].DownloadSpeed + out.results[i].UploadSpeed
+	for i := 1; i < out.Acceptable; i++ {
+		prev := out.Results[i-1].DownloadSpeed + out.Results[i-1].UploadSpeed
+		cur := out.Results[i].DownloadSpeed + out.Results[i].UploadSpeed
 		if cur > prev {
 			t.Fatalf("results not sorted by combined speed at %d", i)
 		}
 	}
-	if keyOf(PingResult{IP: out.results[0].IP, Port: out.results[0].Port}) != keyOf(pool[5]) {
+	if keyOf(PingResult{IP: out.Results[0].IP, Port: out.Results[0].Port}) != keyOf(pool[5]) {
 		t.Fatalf("best combined speed must rank first")
 	}
-	keys := resultKeys(out.results)
+	keys := resultKeys(out.Results)
 	idx := map[string]int{}
 	for i, k := range keys {
 		idx[k] = i
@@ -401,20 +401,20 @@ func TestInterruptDuringAdaptiveSearchKeepsCompletedResults(t *testing.T) {
 	}
 	f.closeAt = 12
 	out := adaptiveSpeedSearch(f.stop, pool, 10, f.probe, nil)
-	if out.tested != 12 || len(f.calls) != 12 {
-		t.Fatalf("no candidate may start after the interrupt, tested=%d calls=%d", out.tested, len(f.calls))
+	if out.Tested != 12 || len(f.calls) != 12 {
+		t.Fatalf("no candidate may start after the interrupt, tested=%d calls=%d", out.Tested, len(f.calls))
 	}
 	tested := map[string]bool{}
 	for _, k := range f.calls {
 		tested[k] = true
 	}
-	for _, k := range resultKeys(out.results) {
+	for _, k := range resultKeys(out.Results) {
 		if !tested[k] {
 			t.Fatalf("untested candidate %s appeared in the results", k)
 		}
 	}
-	if out.acceptable != 7 || len(out.results) != 10 || countZero(out.results) != 3 {
-		t.Fatalf("expected 7 acceptable + 3 fallback after interrupt, got acceptable=%d total=%d zero=%d", out.acceptable, len(out.results), countZero(out.results))
+	if out.Acceptable != 7 || len(out.Results) != 10 || countZero(out.Results) != 3 {
+		t.Fatalf("expected 7 acceptable + 3 fallback after interrupt, got acceptable=%d total=%d zero=%d", out.Acceptable, len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -423,8 +423,8 @@ func TestInterruptBeforeAnyTestReturnsNothingFabricated(t *testing.T) {
 	f := newFakeSpeeds([2]float64{0, 0})
 	close(f.stop)
 	out := adaptiveSpeedSearch(f.stop, pool, 10, f.probe, nil)
-	if len(out.results) != 0 || out.tested != 0 || len(f.calls) != 0 {
-		t.Fatalf("untested candidates must never be reported, got %d results", len(out.results))
+	if len(out.Results) != 0 || out.Tested != 0 || len(f.calls) != 0 {
+		t.Fatalf("untested candidates must never be reported, got %d results", len(out.Results))
 	}
 }
 
@@ -433,8 +433,8 @@ func TestInterruptKeepsOnlyCompletedZeroResults(t *testing.T) {
 	f := newFakeSpeeds([2]float64{0, 0})
 	f.closeAt = 3
 	out := adaptiveSpeedSearch(f.stop, pool, 10, f.probe, nil)
-	if len(out.results) != 3 || countZero(out.results) != 3 {
-		t.Fatalf("completed zero results must be preserved, got %d", len(out.results))
+	if len(out.Results) != 3 || countZero(out.Results) != 3 {
+		t.Fatalf("completed zero results must be preserved, got %d", len(out.Results))
 	}
 }
 
@@ -445,9 +445,9 @@ func TestDuplicatePingEntriesAreTestedOnce(t *testing.T) {
 	f := newFakeSpeeds([2]float64{0, 0})
 	out := adaptiveSpeedSearch(nil, orderedSpeedCandidates(pool), 10, f.probe, nil)
 	assertNoDuplicates(t, f.calls)
-	assertNoDuplicates(t, resultKeys(out.results))
-	if out.tested != 15 {
-		t.Fatalf("expected 15 unique candidates tested, got %d", out.tested)
+	assertNoDuplicates(t, resultKeys(out.Results))
+	if out.Tested != 15 {
+		t.Fatalf("expected 15 unique candidates tested, got %d", out.Tested)
 	}
 }
 
@@ -554,11 +554,11 @@ func TestMultiPortAdaptiveSearchFollowsCandidateOrderWithoutRepeats(t *testing.T
 			t.Fatalf("call %d tested %s but candidate order says %s", i, k, keyOf(candidates[i]))
 		}
 	}
-	if out.tested != len(candidates) {
-		t.Fatalf("with fewer than 10 acceptable the whole pool is searched, tested=%d of %d", out.tested, len(candidates))
+	if out.Tested != len(candidates) {
+		t.Fatalf("with fewer than 10 acceptable the whole pool is searched, tested=%d of %d", out.Tested, len(candidates))
 	}
-	if out.acceptable != 3 || len(out.results) != 10 || countZero(out.results) != 7 {
-		t.Fatalf("unexpected mix: acceptable=%d total=%d zero=%d", out.acceptable, len(out.results), countZero(out.results))
+	if out.Acceptable != 3 || len(out.Results) != 10 || countZero(out.Results) != 7 {
+		t.Fatalf("unexpected mix: acceptable=%d total=%d zero=%d", out.Acceptable, len(out.Results), countZero(out.Results))
 	}
 }
 
@@ -598,13 +598,13 @@ func TestNormalAndXrayModesBehaveIdentically(t *testing.T) {
 			fn := newFakeSpeeds([2]float64{1.5, 0.5})
 			setup(pool, fn)
 			fn.install(t)
-			normal := SpeedTest(nil, pool)
+			normal := SpeedTest(nil, pool).Results
 			normalCalls := append([]string{}, fn.calls...)
 
 			fx := newFakeSpeeds([2]float64{1.5, 0.5})
 			setup(pool, fx)
 			fx.install(t)
-			xray := SpeedTestViaXray(nil, pool)
+			xray := SpeedTestViaXray(nil, pool).Results
 
 			ns, xs := resultSignature(normal), resultSignature(xray)
 			if fmt.Sprint(ns) != fmt.Sprint(xs) {
@@ -623,8 +623,8 @@ func TestNormalAndXrayModesBehaveIdentically(t *testing.T) {
 
 func TestSpeedPhaseStopsAtTenInBothModes(t *testing.T) {
 	for name, run := range map[string]func([]PingResult) []IPResult{
-		"normal": func(p []PingResult) []IPResult { return SpeedTest(nil, p) },
-		"xray":   func(p []PingResult) []IPResult { return SpeedTestViaXray(nil, p) },
+		"normal": func(p []PingResult) []IPResult { return SpeedTest(nil, p).Results },
+		"xray":   func(p []PingResult) []IPResult { return SpeedTestViaXray(nil, p).Results },
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFakeSpeeds([2]float64{1, 1})
@@ -642,7 +642,7 @@ func TestSpeedPhaseUsesScanPortInMultiPortMode(t *testing.T) {
 	pool := []PingResult{testPing(1, 443), testPing(1, 8443), testPing(2, 8443)}
 	f := newFakeSpeeds([2]float64{1, 1})
 	f.install(t)
-	results := SpeedTest(nil, pool)
+	results := SpeedTest(nil, pool).Results
 	if len(results) != 3 {
 		t.Fatalf("expected 3 results, got %d", len(results))
 	}
@@ -656,7 +656,7 @@ func TestSpeedPhaseUsesScanPortInMultiPortMode(t *testing.T) {
 }
 
 func TestSpeedPhaseInterruptedKeepsCompletedAndSkipsUntested(t *testing.T) {
-	for name, run := range map[string]func(<-chan struct{}, []PingResult) []IPResult{
+	for name, run := range map[string]func(<-chan struct{}, []PingResult) SpeedReport{
 		"normal": SpeedTest,
 		"xray":   SpeedTestViaXray,
 	} {
@@ -668,7 +668,7 @@ func TestSpeedPhaseInterruptedKeepsCompletedAndSkipsUntested(t *testing.T) {
 			}
 			f.closeAt = 11
 			f.install(t)
-			results := run(f.stop, pool)
+			results := run(f.stop, pool).Results
 			if len(f.calls) != 11 {
 				t.Fatalf("expected 11 candidates tested before the interrupt, got %d", len(f.calls))
 			}
@@ -718,7 +718,7 @@ func TestSmallResponsivePoolAfterInterruptedDiscovery(t *testing.T) {
 
 	f := newFakeSpeeds([2]float64{0, 0})
 	f.install(t)
-	results := SpeedTest(nil, full)
+	results := SpeedTest(nil, full).Results
 	if len(results) != 4 || countZero(results) != 4 {
 		t.Fatalf("all 4 tested candidates must be returned even with zero speeds, got %d", len(results))
 	}
@@ -726,7 +726,7 @@ func TestSmallResponsivePoolAfterInterruptedDiscovery(t *testing.T) {
 		t.Fatalf("expected 4 tests, got %d", len(f.calls))
 	}
 
-	results = SpeedTest(nil, partial)
+	results = SpeedTest(nil, partial).Results
 	if len(results) != len(partial) {
 		t.Fatalf("results (%d) must match the %d candidates actually available", len(results), len(partial))
 	}
