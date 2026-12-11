@@ -95,6 +95,15 @@ func (c *interruptController) currentPhase() scanPhase {
 	return c.phase
 }
 
+func startInterruptHandling(signals <-chan os.Signal, release func(), resumeInSpeed bool) *interruptController {
+	c := newInterruptController(release)
+	if resumeInSpeed {
+		c.beginSpeed()
+	}
+	go c.listen(signals)
+	return c
+}
+
 func (c *interruptController) listen(signals <-chan os.Signal) {
 	for range signals {
 		fmt.Println()
