@@ -151,10 +151,11 @@ func TestRealMultipleSignalsAreHandledConsistently(t *testing.T) {
 }
 
 type localSpeedServer struct {
-	port     int
-	started  chan struct{}
-	proceed  chan struct{}
-	proceeds sync.Once
+	port      int
+	started   chan struct{}
+	proceed   chan struct{}
+	proceeds  sync.Once
+	downloads int32
 }
 
 func startLocalSpeedServer(t *testing.T) *localSpeedServer {
@@ -163,6 +164,7 @@ func startLocalSpeedServer(t *testing.T) *localSpeedServer {
 	var first sync.Once
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet {
+			atomic.AddInt32(&s.downloads, 1)
 			first.Do(func() {
 				close(s.started)
 				<-s.proceed
@@ -283,5 +285,92 @@ func TestRealSignalDuringFinishedPhaseIsIgnoredByTheSearch(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if closed(r.ctl.pingStop()) || closed(r.ctl.speedStop()) || atomic.LoadInt32(r.releases) != 0 {
 		t.Fatalf("a signal after the search finished must not alter the finished search")
+	}
+}
+
+func listenForRealSignals(t *testing.T) (chan os.Signal, *int32) {
+	t.Helper()
+	var releases int32
+	signals := make(chan os.Signal, 8)
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	t.Cleanup(func() { signal.Ignore(os.Interrupt, syscall.SIGTERM) })
+	return signals, &releases
+}
+
+func TestRealSignalDuringResumeInitializationIsASpeedInterrupt(t *testing.T) {
+	signals, releases := listenForRealSignals(t)
+	sendRealSignal(t, syscall.SIGINT)
+	deadline := time.Now().Add(5 * time.Second)
+	for len(signals) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("the real signal never reached the channel")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	c := startInterruptHandling(signals, func() { atomic.AddInt32(releases, 1) }, true)
+
+	waitClosed(t, c.speedStop(), "the speed stop channel")
+	waitForCount(t, releases, 1)
+	if closed(c.pingStop()) {
+		t.Fatalf("the interruption was assigned to the ping phase")
+	}
+}
+
+func TestResumedSpeedSignalKeepsActiveCandidateAndStartsNoOther(t *testing.T) {
+	server := startLocalSpeedServer(t)
+	pool := discoverLoopbackPool(t, server.port, make(chan struct{}))
+
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chdir(old) })
+
+	cp := scanner.NewCheckpoint(1, 0, []int{server.port}, 100, 11)
+	cp.MarkPingDone(pool)
+	loaded := scanner.LoadCheckpoint()
+	if loaded == nil || loaded.Phase != scanner.PhaseSpeed {
+		t.Fatalf("the resumed checkpoint must be in the speed phase")
+	}
+	resumedPool := loaded.GetPingResults()
+
+	signals, releases := listenForRealSignals(t)
+	c := startInterruptHandling(signals, func() { atomic.AddInt32(releases, 1) }, loaded.Phase == scanner.PhaseSpeed)
+
+	reports := make(chan scanner.SpeedReport, 1)
+	go func() { reports <- scanner.SpeedTest(c.speedStop(), resumedPool) }()
+
+	waitClosed(t, server.started, "the first candidate's test to begin")
+	sendRealSignal(t, syscall.SIGINT)
+	waitClosed(t, c.speedStop(), "the speed stop channel")
+	waitForCount(t, releases, 1)
+	server.release()
+
+	var report scanner.SpeedReport
+	select {
+	case report = <-reports:
+	case <-time.After(60 * time.Second):
+		t.Fatalf("the resumed speed test never finished after the interrupt")
+	}
+
+	if report.Reason != scanner.StopInterrupted || scanEndFor(report.Reason) != scanStoppedByUser {
+		t.Fatalf("the termination reason must be a manual stop, got %d", report.Reason)
+	}
+	if report.Tested != 1 || len(report.Results) != 1 {
+		t.Fatalf("the active candidate must be kept and no other started: tested=%d results=%d", report.Tested, len(report.Results))
+	}
+	if atomic.LoadInt32(&server.downloads) != 1 {
+		t.Fatalf("exactly one candidate may have been tested, the server saw %d downloads", atomic.LoadInt32(&server.downloads))
+	}
+	if closed(c.pingStop()) || atomic.LoadInt32(releases) != 1 {
+		t.Fatalf("the interruption must be handled exactly once in the speed phase")
+	}
+	loaded.RecordSpeedOutcome(report.Reason)
+	if again := scanner.LoadCheckpoint(); again == nil || again.Phase != scanner.PhaseSpeed || len(again.GetPingResults()) != len(pool) {
+		t.Fatalf("the scan state must stay resumable and consistent with the manual stop")
 	}
 }
