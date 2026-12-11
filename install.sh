@@ -184,7 +184,12 @@ fi
 echo ""
 echo "[6/6] Building clean-ip-scanner..."
 echo "  (This may take 1-2 minutes...)"
-CGO_ENABLED=0 go build -buildmode=pie -ldflags="-s -w" -o clean-ip-scanner || { echo "✗ Build failed"; exit 1; }
+VERSION=$(jq -r '.version // empty' project-metadata.json 2>/dev/null || true)
+if ! echo "$VERSION" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "✗ Invalid or missing version in project-metadata.json"
+    exit 1
+fi
+CGO_ENABLED=0 go build -buildmode=pie -ldflags="-s -w -X main.version=${VERSION}" -o clean-ip-scanner || { echo "✗ Build failed"; exit 1; }
 if [ ! -f "clean-ip-scanner" ]; then
     echo "✗ Build failed - executable not created"
     exit 1
