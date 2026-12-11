@@ -314,10 +314,9 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	interrupts := newInterruptController(func() { signal.Reset(os.Interrupt, syscall.SIGTERM) })
+	interrupts := startInterruptHandling(sigChan, func() { signal.Reset(os.Interrupt, syscall.SIGTERM) }, skipPingPhase)
 	stopPingCh := interrupts.pingStop()
 	stopSpeedCh := interrupts.speedStop()
-	go interrupts.listen(sigChan)
 
 	startTime := time.Now()
 
@@ -326,7 +325,6 @@ func main() {
 
 	if skipPingPhase {
 		color.New(color.FgCyan).Printf("Resuming at speed test phase with %d responsive %s...\n\n", len(existingPRs), unit)
-		interrupts.beginSpeed()
 		pingResults = existingPRs
 	} else {
 		ipRanges := config.GetCloudflareRanges()
