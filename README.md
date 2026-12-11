@@ -449,7 +449,7 @@ cp clean_ips.txt clean_ips_list.txt ~/storage/downloads/
 =================================================
 ...:..::.::: Engineered by: Anonymous :::.::..:...
 
-Version: 5.0.0
+Version: 5.1.0
 
 Optimized for Iran network conditions
 Press Ctrl+C at any time to stop and see results found so far.
