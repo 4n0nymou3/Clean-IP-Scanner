@@ -3,10 +3,6 @@ name: Build and Release
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Release version (e.g., 5.0.0)'
-        required: true
-        type: string
       prerelease:
         description: 'Mark as pre-release'
         required: false
@@ -26,6 +22,18 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Read project metadata
+        id: metadata
+        run: |
+          VERSION=$(python3 scripts/project_metadata.py version)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release version: ${VERSION}"
+
+      - name: Validate metadata tooling and generated README
+        run: |
+          python3 -m unittest discover -s scripts -p "test_*.py"
+          python3 scripts/generate_readme.py --check
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -37,13 +45,18 @@ jobs:
           go mod tidy
 
       - name: Build clean-ip-scanner for Android ARM64
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o clean-ip-scanner
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w -X main.version=${VERSION}" -o clean-ip-scanner
 
       - name: Verify Go build
+        env:
+          VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           file clean-ip-scanner
           ls -lh clean-ip-scanner
+          go version -m clean-ip-scanner | grep -F -e "main.version=${VERSION}\""
 
       - name: Download Xray core latest stable (Android ARM64-v8a)
         run: |
@@ -174,67 +187,17 @@ jobs:
           echo "Created clean-ip-scanner-arm64.zip"
           ls -lh clean-ip-scanner-arm64.zip
 
+      - name: Generate release body from project metadata
+        env:
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          python3 scripts/generate_release_body.py --repository "${REPOSITORY}" --output "${RUNNER_TEMP}/release-body.md"
+
       - name: Create Release and Upload Asset
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.event.inputs.version }}
-          name: v${{ github.event.inputs.version }}
+          tag_name: v${{ steps.metadata.outputs.version }}
+          name: v${{ steps.metadata.outputs.version }}
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
           files: clean-ip-scanner-arm64.zip
-          body: |
-            ## Clean IP Scanner v${{ github.event.inputs.version }}
-            
-            **Clean IP Scanner for Termux (Android ARM64)**
-            
-            ### Installation (Direct Download)
-            
-            ```
-            pkg update && pkg upgrade -y && pkg install -y wget unzip && wget https://github.com/${{ github.repository }}/releases/latest/download/clean-ip-scanner-arm64.zip && unzip clean-ip-scanner-arm64.zip && chmod +x clean-ip-scanner
-            ```
-            
-            Then run:
-            
-            ```
-            ./clean-ip-scanner
-            ```
-            
-            ### Installation (Build from Source with Xray)
-            
-            ```
-            curl -sL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | bash
-            ```
-            
-            ### Usage
-            
-            ```
-            clean-ip-scanner
-            ```
-            
-            Then choose: 1 for normal scan, 2 for Xray scan.
-            
-            Press Ctrl+C to stop and see results.
-            
-            ### What's New in v5.0.0
-            
-            - Speed testing is now adaptive: if an IP shows `0.00 MB/s` for both download and upload, the scanner automatically tests the next candidates from the responsive list until 10 IPs with at least one non-zero speed are found
-            - An IP is only replaced when both displayed speeds are `0.00 MB/s`; one zero speed is still accepted
-            - Replacement stops as soon as 10 acceptable results are found, so no extra IPs are tested unnecessarily
-            - If not enough replacements exist, the tested zero-speed IPs are kept as fallback results and are never lost; untested candidates are never shown as `0.00 MB/s`
-            - Works the same in Normal and Xray modes, with single or multiple ports, and no IP:Port pair is tested twice
-            - Ctrl+C during the speed test keeps every completed result
-            - The replacement search now stops early when speed tests keep returning `0.00 MB/s` for both download and upload, using a simple failure-credit rule (20 credits, -1 per failed test, +10 per successful one, capped at 40) instead of testing the whole candidate list; completed results are always kept and untested IPs are not treated as unusable
-            - The terminal now states exactly why the search ended: target reached, all candidates tested, sustained failures, low success rate, or manual stop
-            - Ctrl+C always takes priority when the search decides how to end, and the completed result of the test in progress is kept
-            - A scan that ended through the automatic early stop stays resumable, so the same responsive IPs can be speed-tested again later without repeating the latency scan
-            - README corrected to describe the real behavior, including that the Xray-mode speed test connects directly to each candidate IP
-            
-            ### Xray Mode Configuration
-            
-            Choose **Xray scan** and paste your config when asked:
-            - **URL format** → saved to `config/xray_config.txt`
-            - **JSON format** → saved to `config/xray_config.json`
-            
-            Manual editing of these files is still supported.
-            
-            ---
-            Made with love for Iranian users
+          body_path: ${{ runner.temp }}/release-body.md
