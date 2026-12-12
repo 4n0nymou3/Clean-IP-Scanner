@@ -449,7 +449,7 @@ cp clean_ips.txt clean_ips_list.txt ~/storage/downloads/
 =================================================
 ...:..::.::: Engineered by: Anonymous :::.::..:...
 
-Version: 5.1.1
+Version: 5.1.2
 
 Optimized for Iran network conditions
 Press Ctrl+C at any time to stop and see results found so far.
@@ -748,13 +748,16 @@ chmod +x clean-ip-scanner
 ### روش دوم (ساخت از سورس):
 
 ```bash
-cd ~/Clean-IP-Scanner
-git pull
-pkg install -y python
-VERSION=$(python3 scripts/project_metadata.py version) && CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o clean-ip-scanner
+pkg install -y git python golang && \
+cd ~/Clean-IP-Scanner && \
+git pull && \
+go mod tidy && \
+VERSION=$(python3 scripts/project_metadata.py version) && \
+[ -n "${VERSION}" ] && \
+CGO_ENABLED=0 go build -buildmode=pie -ldflags="-s -w -X main.version=${VERSION}" -o clean-ip-scanner
 ```
 
-> **نکته:** شماره‌ی نسخه از فایل `project-metadata.json` خوانده می‌شود و هنگام ساخت داخل برنامه قرار می‌گیرد. اگر `go build` را بدون این مرحله اجرا کنید، برنامه کار می‌کند ولی به‌جای شماره‌ی نسخه، عبارت `dev` نمایش داده می‌شود.
+> **نکته:** این دستور یک زنجیره است و اگر هر مرحله‌ی آن شکست بخورد، مراحل بعدی (از جمله ساخت برنامه) اجرا نمی‌شوند. دستور `go mod tidy` وابستگی‌های Go را دانلود و آماده می‌کند، چون فایل `go.sum` در مخزن وجود ندارد؛ بدون آن، `go build` با خطای `missing go.sum entry` متوقف می‌شود. شماره‌ی نسخه از فایل `project-metadata.json` خوانده می‌شود و هنگام ساخت داخل برنامه قرار می‌گیرد؛ اگر خواندن نسخه شکست بخورد، برنامه‌ای با نسخه‌ی `dev` ساخته نمی‌شود. ممکن است `go mod tidy` شماره‌ی نسخه‌ی یک وابستگی را در فایل `go.mod` همین دستگاه به‌روز کند؛ این طبیعی است.
 
 ---
 
