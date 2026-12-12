@@ -2,11 +2,15 @@ package scanner
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -16,7 +20,7 @@ const (
 	coreWarningsShown     = 2
 	coreOtherLinesShown   = 5
 	coreOtherLineMaxRunes = 300
-	coreSecretMinLength   = 4
+	coreShortSecretMaxLen = 3
 	coreChainSeparator    = " > "
 	coreHiddenValue       = "[hidden]"
 	coreConfigPlaceholder = "<config>"
@@ -49,6 +53,12 @@ type coreRedactor struct {
 	paths   []string
 }
 
+type coreRedactionRule struct {
+	value       string
+	replacement string
+	wholeToken  bool
+}
+
 type coreOutput struct {
 	fatal    []string
 	warnings []string
@@ -77,8 +87,11 @@ func collectConfigSecrets(configPath string) []string {
 				walk(child, secretKey)
 			}
 		case string:
-			if secretKey && len(value) >= coreSecretMinLength {
+			if secretKey && value != "" {
 				found[value] = true
+				for _, piece := range strings.FieldsFunc(value, func(r rune) bool { return r == '\n' || r == '\r' }) {
+					found[piece] = true
+				}
 			}
 		}
 	}
@@ -104,14 +117,97 @@ func newCoreRedactor(configPath string) *coreRedactor {
 	return redactor
 }
 
+func isCoreDelimiter(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune("\"'`()[]{}<>,;=|:@", r)
+}
+
+func coreBoundaryBefore(text string, at int) bool {
+	if at == 0 {
+		return true
+	}
+	previous, _ := utf8.DecodeLastRuneInString(text[:at])
+	return isCoreDelimiter(previous)
+}
+
+func coreBoundaryAfter(text string, end int) bool {
+	if end >= len(text) {
+		return true
+	}
+	next, size := utf8.DecodeRuneInString(text[end:])
+	if isCoreDelimiter(next) {
+		return true
+	}
+	if strings.ContainsRune(".!?", next) {
+		rest := text[end+size:]
+		if rest == "" {
+			return true
+		}
+		following, _ := utf8.DecodeRuneInString(rest)
+		return isCoreDelimiter(following)
+	}
+	return false
+}
+
+func (rule coreRedactionRule) matchesAt(text string, at int) bool {
+	if !strings.HasPrefix(text[at:], rule.value) {
+		return false
+	}
+	if !rule.wholeToken {
+		return true
+	}
+	return coreBoundaryBefore(text, at) && coreBoundaryAfter(text, at+len(rule.value))
+}
+
+func (r *coreRedactor) rules() []coreRedactionRule {
+	rules := make([]coreRedactionRule, 0, len(r.paths)+len(r.secrets))
+	for _, path := range r.paths {
+		if path != "" {
+			rules = append(rules, coreRedactionRule{value: path, replacement: coreConfigPlaceholder})
+		}
+	}
+	for _, secret := range r.secrets {
+		if secret != "" {
+			rules = append(rules, coreRedactionRule{
+				value:       secret,
+				replacement: coreHiddenValue,
+				wholeToken:  utf8.RuneCountInString(secret) <= coreShortSecretMaxLen,
+			})
+		}
+	}
+	sort.SliceStable(rules, func(a, b int) bool {
+		return len(rules[a].value) > len(rules[b].value)
+	})
+	return rules
+}
+
+func (r *coreRedactor) redactKnown(text string) string {
+	rules := r.rules()
+	if len(rules) == 0 {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		matched := false
+		for _, rule := range rules {
+			if rule.matchesAt(text, i) {
+				out.WriteString(rule.replacement)
+				i += len(rule.value)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			out.WriteByte(text[i])
+			i++
+		}
+	}
+	return out.String()
+}
+
 func (r *coreRedactor) apply(text string) string {
 	if r != nil {
-		for _, path := range r.paths {
-			text = strings.ReplaceAll(text, path, coreConfigPlaceholder)
-		}
-		for _, secret := range r.secrets {
-			text = strings.ReplaceAll(text, secret, coreHiddenValue)
-		}
+		text = r.redactKnown(text)
 	}
 	text = coreUUIDPattern.ReplaceAllString(text, coreHiddenValue)
 	return coreLongTokenPattern.ReplaceAllString(text, coreHiddenValue)
@@ -142,7 +238,7 @@ func classifyCoreLine(text string) coreLineKind {
 func parseCoreOutput(out string, redactor *coreRedactor) coreOutput {
 	var parsed coreOutput
 	seenWarnings := map[string]bool{}
-	for _, raw := range strings.Split(redactor.apply(out), "\n") {
+	for _, raw := range strings.Split(out, "\n") {
 		line := strings.TrimSpace(raw)
 		if line == "" || coreBannerPattern.MatchString(line) || strings.HasPrefix(line, "A unified platform") {
 			continue
@@ -151,7 +247,9 @@ func parseCoreOutput(out string, redactor *coreRedactor) coreOutput {
 		if text == "" {
 			continue
 		}
-		switch classifyCoreLine(text) {
+		kind := classifyCoreLine(text)
+		text = redactor.apply(text)
+		switch kind {
 		case coreLineFatal:
 			parsed.fatal = append(parsed.fatal, text)
 		case coreLineWarning:
@@ -289,4 +387,12 @@ func (c coreOutput) startupDetail() string {
 
 func summarizeCoreOutput(out string) string {
 	return parseCoreOutput(out, nil).describe("")
+}
+
+func urlErrorReason(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return urlErr.Err
+	}
+	return err
 }
