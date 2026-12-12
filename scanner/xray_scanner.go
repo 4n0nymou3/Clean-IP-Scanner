@@ -1138,16 +1138,12 @@ func testIPViaXray(ip *net.IPAddr, port int) (recv int, totalDelay time.Duration
 		time.Sleep(xrayKillSleep)
 	}()
 	if coreExited, err := waitForSocksOrExit(socksPort, xraySocksReadyTimeout, exited); err != nil {
+		parsed := parseCoreOutput(stderrBuf.String(), newCoreRedactor(configPath))
 		if coreExited {
-			detail := summarizeCoreOutput(stderrBuf.String())
-			if detail == "" {
-				detail = "core exited during startup"
-			}
-			recordDiag("configError", label, "core rejected config: "+detail)
+			recordDiag("configError", label, "core rejected config: "+parsed.inline())
 			return
 		}
-		stderrOut := strings.TrimSpace(stderrBuf.String())
-		recordDiag("startupTimeout", label, stderrOut)
+		recordDiag("startupTimeout", label, parsed.startupDetail())
 		return
 	}
 	httpClient, httpErr := makeTestHTTPClient(socksInfo, xrayPingTimeout)
