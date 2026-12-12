@@ -44,6 +44,20 @@ git clone -q https://github.com/4n0nymou3/Clean-IP-Scanner.git || { echo "✗ Fa
 cd Clean-IP-Scanner || { echo "✗ Directory not found"; exit 1; }
 echo "✓ Source code downloaded"
 
+go_version_is_sufficient() {
+    REQUIRED_GO=$(sed -n 's/^go \([0-9][0-9.]*\)$/\1/p' go.mod | head -n 1)
+    CURRENT_GO=$(go env GOVERSION | sed 's/^go//')
+    [ -n "$REQUIRED_GO" ] && [ -n "$CURRENT_GO" ] && [ "$(printf '%s\n%s\n' "$REQUIRED_GO" "$CURRENT_GO" | sort -V | head -n 1)" = "$REQUIRED_GO" ]
+}
+if ! go_version_is_sufficient; then
+    echo "  → Installed Go is older than the version required by go.mod, upgrading golang..."
+    pkg install -y golang || { echo "✗ Failed to upgrade golang"; exit 1; }
+    if ! go_version_is_sufficient; then
+        echo "✗ Go ${REQUIRED_GO} or newer is required but ${CURRENT_GO:-unknown} is installed. Run: pkg update && pkg upgrade"
+        exit 1
+    fi
+fi
+
 echo ""
 echo "[3/6] Downloading dependencies..."
 go mod tidy || { echo "✗ Failed to download dependencies"; exit 1; }
