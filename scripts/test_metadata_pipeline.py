@@ -302,49 +302,108 @@ class ReleaseBodyTests(unittest.TestCase):
 
 
 class DocumentedBuildTests(unittest.TestCase):
+    SETUP_PREFIXES = ("pkg ", "cd ", "git ")
+    DEPENDENCY_COMMAND = "go mod tidy"
+    BUILD_PREFIX = "CGO_ENABLED=0 go build"
+
     def documented_block(self):
         text = project_metadata.read_exact(ROOT / "README.template.md")
         blocks = [block for block in re.findall(r"```bash\n(.*?)```", text, re.S) if "go build" in block]
         self.assertEqual(len(blocks), 1, "the README must document exactly one source build command")
         return blocks[0]
 
+    def documented_segments(self):
+        joined = self.documented_block().replace("\\\n", "").strip()
+        return [segment.strip() for segment in joined.split(" && ")]
+
+    def runnable_segments(self):
+        return [segment for segment in self.documented_segments() if not segment.startswith(self.SETUP_PREFIXES)]
+
+    def segment_index(self, prefix):
+        matches = [index for index, segment in enumerate(self.documented_segments()) if segment.startswith(prefix)]
+        self.assertEqual(len(matches), 1, f"expected exactly one documented step starting with {prefix!r}")
+        return matches[0]
+
+    def build_environment(self):
+        return {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GOFLAGS": "-mod=readonly"}
+
+    def fresh_copy(self, directory):
+        workdir = Path(directory) / "Clean-IP-Scanner"
+        shutil.copytree(ROOT, workdir, ignore=shutil.ignore_patterns(
+            ".git", "__pycache__", "*.zip", "clean-ip-scanner", "clean-ip-scanner-*", "scan_checkpoint*", "go.sum"))
+        self.assertFalse((workdir / "go.sum").exists())
+        return workdir
+
+    def run_chain(self, segments, workdir):
+        return subprocess.run(["bash", "-e", "-c", " && ".join(segments)], cwd=workdir,
+                              capture_output=True, text=True, env=self.build_environment(), timeout=600)
+
+    def guarded_chain(self, replace=None):
+        segments = []
+        for segment in self.runnable_segments():
+            if replace and segment.startswith(replace[0]):
+                segment = replace[1]
+            elif segment.startswith(self.BUILD_PREFIX):
+                segment = "echo BUILD_WAS_ATTEMPTED"
+            segments.append(segment)
+        return segments
+
     def test_documented_command_reads_the_version_and_injects_it(self):
-        block = self.documented_block()
+        joined = " && ".join(self.documented_segments())
         self.assertRegex(
-            block,
-            r"VERSION=\$\(python3 scripts/project_metadata\.py version\) && CGO_ENABLED=0 go build "
-            r'-ldflags="-s -w -X main\.version=\$\{VERSION\}" -o clean-ip-scanner',
+            joined,
+            r"VERSION=\$\(python3 scripts/project_metadata\.py version\) && .*CGO_ENABLED=0 go build "
+            r'-buildmode=pie -ldflags="-s -w -X main\.version=\$\{VERSION\}" -o clean-ip-scanner',
         )
 
-    def test_documented_command_installs_the_python_it_needs(self):
-        self.assertIn("pkg install -y python", self.documented_block())
+    def test_documented_command_installs_the_packages_it_needs(self):
+        install = self.documented_segments()[self.segment_index("pkg install -y")]
+        for package in ("git", "python", "golang"):
+            self.assertRegex(install, rf"\b{package}\b")
+
+    def test_documented_command_prepares_dependencies_before_reading_the_version_and_building(self):
+        dependencies = self.segment_index(self.DEPENDENCY_COMMAND)
+        self.assertLess(dependencies, self.segment_index("VERSION="))
+        self.assertLess(dependencies, self.segment_index(self.BUILD_PREFIX))
+        self.assertLess(self.segment_index("VERSION="), self.segment_index(self.BUILD_PREFIX))
+
+    def test_documented_command_is_one_unbroken_chain(self):
+        lines = self.documented_block().strip().split("\n")
+        for line in lines[:-1]:
+            self.assertTrue(line.endswith(" && \\"), f"every step must continue the chain: {line!r}")
+        self.assertFalse(lines[-1].endswith("\\"))
 
     def test_documented_command_never_hard_codes_the_version(self):
         self.assertIsNone(literal_version_pattern(load_metadata()["version"]).search(self.documented_block()))
 
-    def test_documented_command_produces_a_binary_with_the_metadata_version(self):
+    def test_building_without_dependency_preparation_fails_in_a_fresh_clone(self):
+        if shutil.which("go") is None:
+            self.skipTest("go is required")
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = self.fresh_copy(directory)
+            result = subprocess.run(["go", "build", "-o", "clean-ip-scanner"], cwd=workdir, capture_output=True,
+                                    text=True, env=self.build_environment(), timeout=600)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("go.sum", result.stdout + result.stderr)
+            self.assertFalse((workdir / "clean-ip-scanner").exists())
+
+    def test_documented_command_prepares_dependencies_and_produces_a_binary_with_the_metadata_version(self):
         if shutil.which("go") is None or shutil.which("bash") is None:
             self.skipTest("go and bash are required to run the documented command")
         version = load_metadata()["version"]
-        runnable = [
-            line for line in self.documented_block().split("\n")
-            if line.strip() and not line.startswith(("cd ", "git ", "pkg "))
-        ]
         with tempfile.TemporaryDirectory() as directory:
-            workdir = Path(directory) / "Clean-IP-Scanner"
-            shutil.copytree(ROOT, workdir, ignore=shutil.ignore_patterns(
-                ".git", "__pycache__", "*.zip", "clean-ip-scanner", "clean-ip-scanner-*", "scan_checkpoint*"))
-            environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-            build = subprocess.run(["bash", "-e", "-c", "\n".join(runnable)], cwd=workdir,
-                                   capture_output=True, text=True, env=environment, timeout=600)
+            workdir = self.fresh_copy(directory)
+            build = self.run_chain(self.runnable_segments(), workdir)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            self.assertTrue((workdir / "go.sum").is_file(), "the documented command did not prepare the dependencies")
             binary = workdir / "clean-ip-scanner"
             self.assertTrue(binary.is_file(), "the documented command did not create the binary")
-            info = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True, env=environment)
+            info = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True,
+                                  env=self.build_environment())
             self.assertIn(f'main.version={version}"', info.stdout)
             try:
                 result = subprocess.run([str(binary)], cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True,
-                                        timeout=20, env=environment)
+                                        timeout=20, env=self.build_environment())
                 output = result.stdout
             except subprocess.TimeoutExpired as expired:
                 output = expired.stdout or b""
@@ -355,10 +414,26 @@ class DocumentedBuildTests(unittest.TestCase):
     def test_failed_version_lookup_stops_the_build(self):
         if shutil.which("bash") is None:
             self.skipTest("bash is required")
-        line = [line for line in self.documented_block().split("\n") if line.startswith("VERSION=")][0]
-        broken = line.replace("scripts/project_metadata.py", "scripts/does_not_exist.py")
-        broken = broken.replace("&& CGO_ENABLED=0 go build", "&& echo BUILD_WAS_ATTEMPTED #")
-        result = subprocess.run(["bash", "-c", broken], cwd=ROOT, capture_output=True, text=True)
+        segments = self.guarded_chain(("VERSION=", "VERSION=$(python3 scripts/does_not_exist.py version)"))
+        segments = ["true" if segment == self.DEPENDENCY_COMMAND else segment for segment in segments]
+        result = subprocess.run(["bash", "-c", " && ".join(segments)], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("BUILD_WAS_ATTEMPTED", result.stdout)
+
+    def test_empty_version_stops_the_build(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        segments = self.guarded_chain(("VERSION=", "VERSION=$(true)"))
+        segments = ["true" if segment == self.DEPENDENCY_COMMAND else segment for segment in segments]
+        result = subprocess.run(["bash", "-c", " && ".join(segments)], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("BUILD_WAS_ATTEMPTED", result.stdout)
+
+    def test_failed_dependency_preparation_stops_the_build(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        segments = self.guarded_chain((self.DEPENDENCY_COMMAND, "false"))
+        result = subprocess.run(["bash", "-c", " && ".join(segments)], cwd=ROOT, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("BUILD_WAS_ATTEMPTED", result.stdout)
 
