@@ -750,8 +750,11 @@ chmod +x clean-ip-scanner
 ```bash
 cd ~/Clean-IP-Scanner
 git pull
-CGO_ENABLED=0 go build -ldflags="-s -w" -o clean-ip-scanner
+pkg install -y python
+VERSION=$(python3 scripts/project_metadata.py version) && CGO_ENABLED=0 go build -ldflags="-s -w -X main.version=${VERSION}" -o clean-ip-scanner
 ```
+
+> **نکته:** شماره‌ی نسخه از فایل `project-metadata.json` خوانده می‌شود و هنگام ساخت داخل برنامه قرار می‌گیرد. اگر `go build` را بدون این مرحله اجرا کنید، برنامه کار می‌کند ولی به‌جای شماره‌ی نسخه، عبارت `dev` نمایش داده می‌شود.
 
 ---
 
