@@ -29,11 +29,6 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Release version: ${VERSION}"
 
-      - name: Validate metadata tooling and generated README
-        run: |
-          python3 -m unittest discover -s scripts -p "test_*.py"
-          python3 scripts/generate_readme.py --check
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -43,6 +38,11 @@ jobs:
         run: |
           go mod download
           go mod tidy
+
+      - name: Validate metadata tooling and generated README
+        run: |
+          python3 -m unittest discover -s scripts -p "test_*.py"
+          python3 scripts/generate_readme.py --check
 
       - name: Build clean-ip-scanner for Android ARM64
         env:
