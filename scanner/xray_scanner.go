@@ -467,7 +467,7 @@ func readXrayConfig() (string, bool, error) {
 func parseVlessURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
 	u, err := url.Parse(stripFragment(rawURL))
 	if err != nil {
-		return nil, fmt.Errorf("invalid VLESS URL: %v", err)
+		return nil, fmt.Errorf("invalid VLESS URL: %v", urlErrorReason(err))
 	}
 	uuid := u.User.Username()
 	if uuid == "" {
@@ -603,7 +603,7 @@ func parseVmessURL(rawURL string, scanIP string, override int) (map[string]inter
 func parseTrojanURL(rawURL string, scanIP string, override int) (map[string]interface{}, error) {
 	u, err := url.Parse(stripFragment(rawURL))
 	if err != nil {
-		return nil, fmt.Errorf("invalid config URL: %v", err)
+		return nil, fmt.Errorf("invalid config URL: %v", urlErrorReason(err))
 	}
 	password := u.User.Username()
 	if password == "" {
