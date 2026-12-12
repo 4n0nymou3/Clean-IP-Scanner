@@ -20,7 +20,12 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
 
       - name: Read project metadata
         id: metadata
@@ -30,9 +35,9 @@ jobs:
           echo "Release version: ${VERSION}"
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
-          go-version: '1.23.x'
+          go-version: '1.27.x'
 
       - name: Get Go dependencies
         run: |
@@ -194,7 +199,7 @@ jobs:
           python3 scripts/generate_release_body.py --repository "${REPOSITORY}" --output "${RUNNER_TEMP}/release-body.md"
 
       - name: Create Release and Upload Asset
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: v${{ steps.metadata.outputs.version }}
           name: v${{ steps.metadata.outputs.version }}
