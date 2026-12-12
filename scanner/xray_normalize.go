@@ -511,22 +511,6 @@ func transportHost(ss map[string]interface{}) string {
 	return ""
 }
 
-func summarizeCoreOutput(out string) string {
-	var lines []string
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Xray ") || strings.HasPrefix(line, "A unified platform") {
-			continue
-		}
-		lines = append(lines, line)
-	}
-	text := strings.Join(lines, " | ")
-	if len(text) > 500 {
-		text = text[:500] + "..."
-	}
-	return text
-}
-
 func runXrayConfigTest(cfgPath string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), xrayPreflightTimeout)
 	defer cancel()
@@ -537,11 +521,8 @@ func runXrayConfigTest(cfgPath string) error {
 	}
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
-		summary := summarizeCoreOutput(string(out))
-		if summary == "" {
-			summary = err.Error()
-		}
-		return &coreRejectedError{detail: summary}
+		parsed := parseCoreOutput(string(out), newCoreRedactor(cfgPath))
+		return &coreRejectedError{detail: parsed.describe(exitErr.ProcessState.String())}
 	}
 	if ctx.Err() != nil {
 		return fmt.Errorf("the Xray core did not finish checking the configuration within %v", xrayPreflightTimeout)
