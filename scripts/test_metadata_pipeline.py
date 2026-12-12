@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -300,6 +301,68 @@ class ReleaseBodyTests(unittest.TestCase):
         self.assertEqual(names, set(generate_release_body.REQUIRED_PLACEHOLDERS))
 
 
+class DocumentedBuildTests(unittest.TestCase):
+    def documented_block(self):
+        text = project_metadata.read_exact(ROOT / "README.template.md")
+        blocks = [block for block in re.findall(r"```bash\n(.*?)```", text, re.S) if "go build" in block]
+        self.assertEqual(len(blocks), 1, "the README must document exactly one source build command")
+        return blocks[0]
+
+    def test_documented_command_reads_the_version_and_injects_it(self):
+        block = self.documented_block()
+        self.assertRegex(
+            block,
+            r"VERSION=\$\(python3 scripts/project_metadata\.py version\) && CGO_ENABLED=0 go build "
+            r'-ldflags="-s -w -X main\.version=\$\{VERSION\}" -o clean-ip-scanner',
+        )
+
+    def test_documented_command_installs_the_python_it_needs(self):
+        self.assertIn("pkg install -y python", self.documented_block())
+
+    def test_documented_command_never_hard_codes_the_version(self):
+        self.assertIsNone(literal_version_pattern(load_metadata()["version"]).search(self.documented_block()))
+
+    def test_documented_command_produces_a_binary_with_the_metadata_version(self):
+        if shutil.which("go") is None or shutil.which("bash") is None:
+            self.skipTest("go and bash are required to run the documented command")
+        version = load_metadata()["version"]
+        runnable = [
+            line for line in self.documented_block().split("\n")
+            if line.strip() and not line.startswith(("cd ", "git ", "pkg "))
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            workdir = Path(directory) / "Clean-IP-Scanner"
+            shutil.copytree(ROOT, workdir, ignore=shutil.ignore_patterns(
+                ".git", "__pycache__", "*.zip", "clean-ip-scanner", "clean-ip-scanner-*", "scan_checkpoint*"))
+            environment = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+            build = subprocess.run(["bash", "-e", "-c", "\n".join(runnable)], cwd=workdir,
+                                   capture_output=True, text=True, env=environment, timeout=600)
+            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
+            binary = workdir / "clean-ip-scanner"
+            self.assertTrue(binary.is_file(), "the documented command did not create the binary")
+            info = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True, env=environment)
+            self.assertIn(f'main.version={version}"', info.stdout)
+            try:
+                result = subprocess.run([str(binary)], cwd=workdir, stdin=subprocess.DEVNULL, capture_output=True,
+                                        timeout=20, env=environment)
+                output = result.stdout
+            except subprocess.TimeoutExpired as expired:
+                output = expired.stdout or b""
+            banner = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output.decode("utf-8", errors="replace"))
+            self.assertIn(f"Version: {version}", banner)
+            self.assertNotIn("Version: dev", banner)
+
+    def test_failed_version_lookup_stops_the_build(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        line = [line for line in self.documented_block().split("\n") if line.startswith("VERSION=")][0]
+        broken = line.replace("scripts/project_metadata.py", "scripts/does_not_exist.py")
+        broken = broken.replace("&& CGO_ENABLED=0 go build", "&& echo BUILD_WAS_ATTEMPTED #")
+        result = subprocess.run(["bash", "-c", broken], cwd=ROOT, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("BUILD_WAS_ATTEMPTED", result.stdout)
+
+
 class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.text = WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -346,6 +409,11 @@ class WorkflowTests(unittest.TestCase):
         validation = self.text.index("generate_readme.py --check")
         self.assertIn("unittest discover -s scripts", self.text)
         self.assertLess(validation, self.text.index("go build"))
+
+    def test_validation_runs_after_go_and_its_dependencies_are_ready(self):
+        validation = self.text.index("unittest discover -s scripts")
+        self.assertLess(self.text.index("actions/setup-go"), validation)
+        self.assertLess(self.text.index("go mod download"), validation)
 
     def test_workflow_holds_no_application_version(self):
         self.assertIsNone(literal_version_pattern(self.version).search(self.text))
