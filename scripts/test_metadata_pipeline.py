@@ -396,6 +396,8 @@ class DocumentedBuildTests(unittest.TestCase):
             build = self.run_chain(self.runnable_segments(), workdir)
             self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
             self.assertTrue((workdir / "go.sum").is_file(), "the documented command did not prepare the dependencies")
+            self.assertEqual((workdir / "go.mod").read_text(encoding="utf-8"), (ROOT / "go.mod").read_text(encoding="utf-8"),
+                             "dependency preparation must not need to change go.mod")
             binary = workdir / "clean-ip-scanner"
             self.assertTrue(binary.is_file(), "the documented command did not create the binary")
             info = subprocess.run(["go", "version", "-m", str(binary)], capture_output=True, text=True,
@@ -492,6 +494,82 @@ class WorkflowTests(unittest.TestCase):
 
     def test_workflow_holds_no_application_version(self):
         self.assertIsNone(literal_version_pattern(self.version).search(self.text))
+
+
+class ToolchainConsistencyTests(unittest.TestCase):
+    def setUp(self):
+        self.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        self.installer = (ROOT / "install.sh").read_text(encoding="utf-8")
+        self.go_mod = (ROOT / "go.mod").read_text(encoding="utf-8")
+
+    @staticmethod
+    def as_tuple(version):
+        return tuple(int(part) for part in re.findall(r"\d+", version))
+
+    def test_workflow_go_satisfies_the_go_mod_requirement(self):
+        required = re.search(r"(?m)^go (\d+(?:\.\d+)*)$", self.go_mod).group(1)
+        configured = re.search(r"go-version: '(\d+\.\d+)\.x'", self.workflow).group(1)
+        self.assertGreaterEqual(self.as_tuple(configured), self.as_tuple(required)[:2])
+
+    def test_go_mod_declares_no_toolchain_or_replace_overrides(self):
+        self.assertNotRegex(self.go_mod, r"(?m)^(toolchain|replace)\b")
+
+    def test_workflow_sets_up_python_before_it_runs_a_script(self):
+        self.assertIn("actions/setup-python@", self.workflow)
+        self.assertRegex(self.workflow, r"python-version: '3\.\d+'")
+        self.assertLess(self.workflow.index("actions/setup-python@"), self.workflow.index("scripts/project_metadata.py"))
+
+    def test_every_action_is_pinned_to_a_major_version(self):
+        uses = re.findall(r"(?m)^\s+uses: (\S+)$", self.workflow)
+        self.assertGreaterEqual(len(uses), 4)
+        for reference in uses:
+            self.assertRegex(reference, r"^[\w.-]+/[\w.-]+@v\d+$")
+
+    def test_xray_fallback_version_is_identical_in_workflow_and_installer(self):
+        pattern = r'FALLBACK_VERSION="(v\d+\.\d+\.\d+)"'
+        in_workflow = re.findall(pattern, self.workflow)
+        in_installer = re.findall(pattern, self.installer)
+        self.assertEqual(len(in_workflow), 1)
+        self.assertEqual(len(in_installer), 1)
+        self.assertEqual(in_workflow, in_installer)
+
+    def test_xray_is_downloaded_from_the_latest_stable_release_in_both_paths(self):
+        for text in (self.workflow, self.installer):
+            self.assertIn("api.github.com/repos/XTLS/Xray-core/releases/latest", text)
+            self.assertIn("Xray-android-arm64-v8a.zip", text)
+
+    def test_installer_has_valid_shell_syntax(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        result = subprocess.run(["bash", "-n", str(ROOT / "install.sh")], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def go_guard(self, required, installed):
+        function = re.search(r"(?ms)^go_version_is_sufficient\(\) \{.*?^\}$", self.installer).group(0)
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            (work / "go.mod").write_text(f"module example\n\ngo {required}\n", encoding="utf-8")
+            stub = work / "go"
+            stub.write_text(f'#!/bin/sh\necho go{installed}\n', encoding="utf-8")
+            stub.chmod(0o755)
+            environment = {**os.environ, "PATH": f"{work}:{os.environ['PATH']}"}
+            return subprocess.run(["bash", "-c", function + "\ngo_version_is_sufficient"], cwd=work,
+                                  capture_output=True, text=True, env=environment).returncode
+
+    def test_installer_accepts_a_go_that_meets_the_requirement(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        self.assertEqual(self.go_guard("1.26.0", "1.27.5"), 0)
+        self.assertEqual(self.go_guard("1.26.0", "1.26.0"), 0)
+
+    def test_installer_rejects_a_go_older_than_the_requirement(self):
+        if shutil.which("bash") is None:
+            self.skipTest("bash is required")
+        self.assertNotEqual(self.go_guard("1.26.0", "1.23.5"), 0)
+        self.assertNotEqual(self.go_guard("1.26.0", "1.25.9"), 0)
+
+    def test_installer_checks_go_before_downloading_dependencies(self):
+        self.assertLess(self.installer.index("if ! go_version_is_sufficient"), self.installer.index("go mod tidy"))
 
 
 class SingleSourceTests(unittest.TestCase):
