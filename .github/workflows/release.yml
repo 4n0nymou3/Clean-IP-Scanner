@@ -118,7 +118,7 @@ jobs:
           done
 
           echo "Trying fallback with hardcoded version..."
-          FALLBACK_VERSION="v26.11.9"
+          FALLBACK_VERSION="v26.12.22"
           FALLBACK_URL="https://github.com/XTLS/Xray-core/releases/download/${FALLBACK_VERSION}/Xray-android-arm64-v8a.zip"
           echo "Using fallback URL: $FALLBACK_URL"
 
@@ -153,22 +153,17 @@ jobs:
               {
                 "protocol": "vless",
                 "settings": {
-                  "vnext": [
-                    {
-                      "address": "IP_PLACEHOLDER",
-                      "port": 443,
-                      "users": [
-                        { "id": "your-uuid-here", "encryption": "none", "flow": "xtls-rprx-vision" }
-                      ]
-                    }
-                  ]
+                  "address": "IP_PLACEHOLDER",
+                  "port": 443,
+                  "id": "your-uuid-here",
+                  "encryption": "none",
+                  "flow": "xtls-rprx-vision"
                 },
                 "streamSettings": {
-                  "network": "tcp",
+                  "method": "raw",
                   "security": "tls",
                   "tlsSettings": {
-                    "serverName": "your-domain.com",
-                    "allowInsecure": false
+                    "serverName": "your-domain.com"
                   }
                 }
               }
