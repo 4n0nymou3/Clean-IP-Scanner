@@ -124,7 +124,7 @@ var xrayDiagFirstStderr string
 var xrayFirstFailures []xrayFailReason
 
 var allowedStreamFields = map[string]bool{
-	"network": true, "security": true, "tlsSettings": true,
+	"network": true, "method": true, "security": true, "tlsSettings": true,
 	"realitySettings": true, "wsSettings": true, "grpcSettings": true,
 	"tcpSettings": true, "rawSettings": true, "httpSettings": true,
 	"quicSettings": true, "dsSettings": true, "httpupgradeSettings": true,
@@ -274,6 +274,7 @@ func cleanStreamSettings(ss map[string]interface{}) map[string]interface{} {
 			clean[k] = v
 		}
 	}
+	normalizeStreamMethod(clean)
 	stripInsecureTLS(clean)
 	return clean
 }
@@ -496,19 +497,12 @@ func parseVlessURL(rawURL string, scanIP string, override int) (map[string]inter
 	if encryption == "" {
 		encryption = "none"
 	}
-	user := map[string]interface{}{
+	settings := map[string]interface{}{
+		"address": scanIP, "port": float64(p),
 		"id": uuid, "encryption": encryption, "level": float64(8),
 	}
 	if flow != "" {
-		user["flow"] = flow
-	}
-	settings := map[string]interface{}{
-		"vnext": []interface{}{
-			map[string]interface{}{
-				"address": scanIP, "port": float64(p),
-				"users": []interface{}{user},
-			},
-		},
+		settings["flow"] = flow
 	}
 	return map[string]interface{}{
 		"protocol":       "vless",
@@ -552,15 +546,6 @@ func parseVmessURL(rawURL string, scanIP string, override int) (map[string]inter
 	if override != 0 {
 		p = override
 	}
-	aid := 0
-	switch a := v["aid"].(type) {
-	case float64:
-		aid = int(a)
-	case string:
-		if aInt, e := strconv.Atoi(a); e == nil {
-			aid = aInt
-		}
-	}
 	security, _ := v["scy"].(string)
 	if security == "" {
 		security = "auto"
@@ -580,17 +565,8 @@ func parseVmessURL(rawURL string, scanIP string, override int) (map[string]inter
 		return nil, err
 	}
 	settings := map[string]interface{}{
-		"vnext": []interface{}{
-			map[string]interface{}{
-				"address": scanIP, "port": float64(p),
-				"users": []interface{}{
-					map[string]interface{}{
-						"id": id, "alterId": float64(aid),
-						"security": security, "level": float64(8),
-					},
-				},
-			},
-		},
+		"address": scanIP, "port": float64(p),
+		"id": id, "security": security, "level": float64(8),
 	}
 	return map[string]interface{}{
 		"protocol":       "vmess",
@@ -625,12 +601,8 @@ func parseTrojanURL(rawURL string, scanIP string, override int) (map[string]inte
 		return nil, err
 	}
 	settings := map[string]interface{}{
-		"servers": []interface{}{
-			map[string]interface{}{
-				"address": scanIP, "port": float64(p),
-				"password": password, "level": float64(8),
-			},
-		},
+		"address": scanIP, "port": float64(p),
+		"password": password, "level": float64(8),
 	}
 	return map[string]interface{}{
 		"protocol":       "trojan",
@@ -729,12 +701,8 @@ func parseSSURL(rawURL string, scanIP string, override int) (map[string]interfac
 		return nil, fmt.Errorf("config: could not parse method/password")
 	}
 	settings := map[string]interface{}{
-		"servers": []interface{}{
-			map[string]interface{}{
-				"address": scanIP, "port": float64(p),
-				"method": method, "password": password, "level": float64(8),
-			},
-		},
+		"address": scanIP, "port": float64(p),
+		"method": method, "password": password, "level": float64(8),
 	}
 	return map[string]interface{}{
 		"protocol": "shadowsocks", "settings": settings, "tag": "proxy",
@@ -745,11 +713,7 @@ func buildBaseConfig(inbound, outbound map[string]interface{}) map[string]interf
 	return map[string]interface{}{
 		"log":      map[string]interface{}{"loglevel": "none"},
 		"inbounds": []interface{}{inbound},
-		"outbounds": []interface{}{
-			outbound,
-			map[string]interface{}{"protocol": "freedom", "settings": map[string]interface{}{}, "tag": "direct"},
-			map[string]interface{}{"protocol": "blackhole", "settings": map[string]interface{}{"response": map[string]interface{}{"type": "http"}}, "tag": "block"},
-		},
+		"outbounds": []interface{}{outbound},
 		"routing": map[string]interface{}{
 			"domainStrategy": "AsIs",
 			"rules":          []interface{}{map[string]interface{}{"type": "field", "outboundTag": "proxy", "network": "tcp,udp"}},
@@ -758,6 +722,7 @@ func buildBaseConfig(inbound, outbound map[string]interface{}) map[string]interf
 }
 
 func writeTempConfig(cfg map[string]interface{}) (string, error) {
+	prepareConfigForCore(cfg)
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal config: %v", err)
@@ -898,84 +863,29 @@ func createTempConfigFromContent(content string, isURL bool, ip string, socksPor
 	if !ok {
 		return "", nil, fmt.Errorf("proxy outbound has no 'settings' field")
 	}
-	ipUpdated := false
-	switch strings.ToLower(protocol) {
-	case "vless", "vmess":
-		vnextRaw, ok := settings["vnext"]
-		if !ok && strings.ToLower(protocol) == "vless" && settings["address"] != nil {
-			settings["address"] = ip
-			if override != 0 {
-				settings["port"] = float64(override)
-			}
-			if ss, ok := proxyOutbound["streamSettings"].(map[string]interface{}); ok {
-				currentSecurity, _ := ss["security"].(string)
-				finalSecurity := adjustSecurityForPort(currentSecurity, override, override)
-				if strings.ToLower(finalSecurity) != "tls" && strings.ToLower(finalSecurity) != "reality" {
-					delete(settings, "flow")
-				}
-			} else {
-				delete(settings, "flow")
-			}
-			ipUpdated = true
-			break
-		}
-		if !ok {
-			return "", nil, fmt.Errorf("outbound missing 'vnext'")
-		}
-		vnextSlice, ok := vnextRaw.([]interface{})
-		if !ok || len(vnextSlice) == 0 {
-			return "", nil, fmt.Errorf("outbound 'vnext' is empty")
-		}
-		server, ok := vnextSlice[0].(map[string]interface{})
-		if !ok {
-			return "", nil, fmt.Errorf("outbound server entry is invalid")
-		}
-		server["address"] = ip
-		if override != 0 {
-			server["port"] = float64(override)
-		}
-		if strings.ToLower(protocol) == "vless" {
-			finalSecurity := ""
-			if ss, ok := proxyOutbound["streamSettings"].(map[string]interface{}); ok {
-				currentSecurity, _ := ss["security"].(string)
-				finalSecurity = adjustSecurityForPort(currentSecurity, override, override)
-			}
-			if strings.ToLower(finalSecurity) != "tls" && strings.ToLower(finalSecurity) != "reality" {
-				if usersRaw, ok := server["users"].([]interface{}); ok {
-					for _, uRaw := range usersRaw {
-						if um, ok := uRaw.(map[string]interface{}); ok {
-							delete(um, "flow")
-						}
-					}
-				}
-			}
-		}
-		vnextSlice[0] = server
-		settings["vnext"] = vnextSlice
-		ipUpdated = true
-	case "trojan", "shadowsocks":
-		serversRaw, ok := settings["servers"]
-		if !ok {
-			return "", nil, fmt.Errorf("outbound missing 'servers'")
-		}
-		serversSlice, ok := serversRaw.([]interface{})
-		if !ok || len(serversSlice) == 0 {
-			return "", nil, fmt.Errorf("outbound 'servers' is empty")
-		}
-		server, ok := serversSlice[0].(map[string]interface{})
-		if !ok {
-			return "", nil, fmt.Errorf("outbound server entry is invalid")
-		}
-		server["address"] = ip
-		if override != 0 {
-			server["port"] = float64(override)
-		}
-		serversSlice[0] = server
-		settings["servers"] = serversSlice
-		ipUpdated = true
-	}
-	if !ipUpdated {
+	lowerProtocol := strings.ToLower(protocol)
+	switch lowerProtocol {
+	case "vless", "vmess", "trojan", "shadowsocks":
+	default:
 		return "", nil, fmt.Errorf("unsupported proxy protocol: %s", protocol)
+	}
+	settings, err := flattenOutboundSettings(lowerProtocol, settings)
+	if err != nil {
+		return "", nil, err
+	}
+	settings["address"] = ip
+	if override != 0 {
+		settings["port"] = float64(override)
+	}
+	if lowerProtocol == "vless" {
+		finalSecurity := ""
+		if ss, ok := proxyOutbound["streamSettings"].(map[string]interface{}); ok {
+			currentSecurity, _ := ss["security"].(string)
+			finalSecurity = adjustSecurityForPort(currentSecurity, override, override)
+		}
+		if strings.ToLower(finalSecurity) != "tls" && strings.ToLower(finalSecurity) != "reality" {
+			delete(settings, "flow")
+		}
 	}
 	cleanedProxy := map[string]interface{}{
 		"protocol": proxyOutbound["protocol"], "settings": settings, "tag": "proxy",
@@ -990,21 +900,17 @@ func createTempConfigFromContent(content string, isURL bool, ip string, socksPor
 	if err := validateOutbound(cleanedProxy); err != nil {
 		return "", nil, err
 	}
-	if mux, ok := proxyOutbound["mux"].(map[string]interface{}); ok {
-		if enabled, _ := mux["enabled"].(bool); !enabled {
-			cleanedProxy["mux"] = map[string]interface{}{"enabled": false}
-		}
-	}
-	newOutbounds := []interface{}{
-		cleanedProxy,
-		map[string]interface{}{"protocol": "freedom", "settings": map[string]interface{}{}, "tag": "direct"},
-		map[string]interface{}{"protocol": "blackhole", "settings": map[string]interface{}{"response": map[string]interface{}{"type": "http"}}, "tag": "block"},
-	}
+	newOutbounds := []interface{}{cleanedProxy}
 	if dialerProxyTag != "" {
 		if refOut, found := outboundsByTag[dialerProxyTag]; found {
 			cleanRef := map[string]interface{}{"protocol": refOut["protocol"], "tag": dialerProxyTag}
 			if refSettings, ok := refOut["settings"].(map[string]interface{}); ok {
-				cleanRef["settings"] = refSettings
+				refProtocol, _ := refOut["protocol"].(string)
+				flat, err := flattenOutboundSettings(refProtocol, refSettings)
+				if err != nil {
+					return "", nil, fmt.Errorf("dialerProxy outbound '%s': %v", dialerProxyTag, err)
+				}
+				cleanRef["settings"] = flat
 			}
 			if refSS, ok := refOut["streamSettings"].(map[string]interface{}); ok {
 				cleanRef["streamSettings"] = cleanStreamSettings(refSS)
