@@ -43,13 +43,12 @@ func sub(t *testing.T, m map[string]interface{}, key string) map[string]interfac
 
 func vlessUser(t *testing.T, out map[string]interface{}) map[string]interface{} {
 	t.Helper()
-	vnext := sub(t, out, "settings")["vnext"].([]interface{})[0].(map[string]interface{})
-	return vnext["users"].([]interface{})[0].(map[string]interface{})
+	return sub(t, out, "settings")
 }
 
 func vlessServer(t *testing.T, out map[string]interface{}) map[string]interface{} {
 	t.Helper()
-	return sub(t, out, "settings")["vnext"].([]interface{})[0].(map[string]interface{})
+	return sub(t, out, "settings")
 }
 
 func linkError(t *testing.T, raw string, want string) {
@@ -76,8 +75,8 @@ func TestURLWebSocketRegression(t *testing.T) {
 	if ws["path"] != "/?ed=2560" {
 		t.Fatalf("path = %v", ws["path"])
 	}
-	if sub(t, ws, "headers")["Host"] != "cdn.test" {
-		t.Fatalf("host header = %v", ws["headers"])
+	if ws["host"] != "cdn.test" {
+		t.Fatalf("host = %v", ws["host"])
 	}
 	tls := sub(t, ss, "tlsSettings")
 	if tls["serverName"] != "cdn.test" || tls["fingerprint"] != "chrome" {
@@ -183,7 +182,7 @@ func TestURLHostAndSNIStaySeparate(t *testing.T) {
 	if sub(t, ss, "tlsSettings")["serverName"] != "sni.test" {
 		t.Fatalf("sni lost: %v", ss)
 	}
-	if sub(t, sub(t, ss, "wsSettings"), "headers")["Host"] != "host.test" {
+	if sub(t, ss, "wsSettings")["host"] != "host.test" {
 		t.Fatalf("host lost: %v", ss)
 	}
 	peer := "vless://" + testUUID + "@srv.test:443?type=ws&security=tls&peer=peer.test&path=%2F"
@@ -311,13 +310,13 @@ func TestURLVMessTrojanShadowsocksCompatibility(t *testing.T) {
 	if streamOf(t, tr)["security"] != "tls" {
 		t.Fatalf("trojan must default to tls")
 	}
-	srv := sub(t, tr, "settings")["servers"].([]interface{})[0].(map[string]interface{})
+	srv := sub(t, tr, "settings")
 	if srv["password"] != "secretpass" || srv["address"] != "198.51.100.7" {
 		t.Fatalf("trojan server = %v", srv)
 	}
 	userinfo := base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pw123"))
 	ssOut := linkOutbound(t, "ss://"+userinfo+"@srv.test:8388#Name", 0)
-	s := sub(t, ssOut, "settings")["servers"].([]interface{})[0].(map[string]interface{})
+	s := sub(t, ssOut, "settings")
 	if ssOut["protocol"] != "shadowsocks" || s["method"] != "aes-256-gcm" || s["password"] != "pw123" || s["port"] != float64(8388) {
 		t.Fatalf("shadowsocks = %v", ssOut)
 	}
@@ -408,7 +407,7 @@ func TestJSONXHTTPPreserved(t *testing.T) {
 	cfg := buildFromJSON(t, jsonConfigWith(xhttpJSONStream, ""), "198.51.100.9", 0)
 	proxy := proxyOf(t, cfg)
 	ss := streamOf(t, proxy)
-	if ss["network"] != "xhttp" || ss["security"] != "tls" {
+	if ss["method"] != "xhttp" || ss["security"] != "tls" {
 		t.Fatalf("stream = %v", ss)
 	}
 	x := sub(t, ss, "xhttpSettings")
@@ -441,7 +440,7 @@ func TestJSONSplitHTTPSettingsPreserved(t *testing.T) {
 	stream := `{"network": "splithttp", "security": "tls", "tlsSettings": {"serverName": "cdn.test"}, "splithttpSettings": {"host": "cdn.test", "path": "/legacy", "mode": "packet-up"}}`
 	ss := streamOf(t, proxyOf(t, buildFromJSON(t, jsonConfigWith(stream, ""), "198.51.100.9", 0)))
 	s := sub(t, ss, "splithttpSettings")
-	if ss["network"] != "splithttp" || s["path"] != "/legacy" || s["mode"] != "packet-up" {
+	if ss["method"] != "splithttp" || s["path"] != "/legacy" || s["mode"] != "packet-up" {
 		t.Fatalf("stream = %v", ss)
 	}
 }
@@ -454,7 +453,7 @@ func TestJSONHostAndSNIPreservedOnIPReplacement(t *testing.T) {
 		t.Fatalf("sni changed: %v", ss)
 	}
 	ws := sub(t, ss, "wsSettings")
-	if sub(t, ws, "headers")["Host"] != "host.test" || ws["path"] != "/?ed=2560" {
+	if ws["host"] != "host.test" || ws["path"] != "/?ed=2560" {
 		t.Fatalf("ws = %v", ws)
 	}
 	server := vlessServer(t, proxy)
