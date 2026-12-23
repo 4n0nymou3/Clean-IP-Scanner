@@ -248,7 +248,7 @@ func buildStreamFromParams(q map[string]string, defaultSecurity string, port int
 			wsSettings["path"] = path
 		}
 		if host != "" {
-			wsSettings["headers"] = map[string]interface{}{"Host": host}
+			wsSettings["host"] = host
 		}
 		ss["wsSettings"] = wsSettings
 	case "grpc":
@@ -316,22 +316,6 @@ func validPortValue(v interface{}) bool {
 	return ok && f >= 1 && f <= 65535 && f == float64(int(f))
 }
 
-func firstEntry(settings map[string]interface{}, key string) (map[string]interface{}, error) {
-	raw, ok := settings[key]
-	if !ok {
-		return nil, fmt.Errorf("outbound settings are missing '%s'", key)
-	}
-	list, ok := raw.([]interface{})
-	if !ok || len(list) == 0 {
-		return nil, fmt.Errorf("outbound '%s' must be a non-empty array", key)
-	}
-	entry, ok := list[0].(map[string]interface{})
-	if !ok {
-		return nil, fmt.Errorf("outbound '%s' entry is not a valid object", key)
-	}
-	return entry, nil
-}
-
 func nonEmptyString(m map[string]interface{}, key string) bool {
 	s, _ := m[key].(string)
 	return strings.TrimSpace(s) != ""
@@ -344,42 +328,17 @@ func validateOutbound(out map[string]interface{}) error {
 	if !ok {
 		return fmt.Errorf("proxy outbound has no 'settings' object")
 	}
-	var server map[string]interface{}
-	var err error
+	server := settings
 	switch protocol {
 	case "vless", "vmess":
-		if _, hasVnext := settings["vnext"]; !hasVnext && protocol == "vless" {
-			server = settings
-			if !nonEmptyString(server, "id") {
-				return fmt.Errorf("VLESS outbound is missing the user id (UUID)")
-			}
-			break
-		}
-		server, err = firstEntry(settings, "vnext")
-		if err != nil {
-			return err
-		}
-		users, _ := server["users"].([]interface{})
-		if len(users) == 0 {
-			return fmt.Errorf("%s outbound has no users — the user id (UUID) is missing", strings.ToUpper(protocol))
-		}
-		user, _ := users[0].(map[string]interface{})
-		if user == nil || !nonEmptyString(user, "id") {
+		if !nonEmptyString(server, "id") {
 			return fmt.Errorf("%s outbound is missing the user id (UUID)", strings.ToUpper(protocol))
 		}
 	case "trojan":
-		server, err = firstEntry(settings, "servers")
-		if err != nil {
-			return err
-		}
 		if !nonEmptyString(server, "password") {
 			return fmt.Errorf("Trojan outbound is missing the password")
 		}
 	case "shadowsocks":
-		server, err = firstEntry(settings, "servers")
-		if err != nil {
-			return err
-		}
 		if !nonEmptyString(server, "method") || !nonEmptyString(server, "password") {
 			return fmt.Errorf("Shadowsocks outbound is missing the method or the password")
 		}
