@@ -645,35 +645,28 @@ nano config/xray_config.json
     {
       "protocol": "vless",
       "settings": {
-        "vnext": [
-          {
-            "address": "your-server-ip-or-domain",
-            "port": 443,
-            "users": [
-              {
-                "id": "your-uuid-here",
-                "encryption": "none"
-              }
-            ]
-          }
-        ]
+        "address": "your-server-ip-or-domain",
+        "port": 443,
+        "id": "your-uuid-here",
+        "encryption": "none"
       },
       "streamSettings": {
-        "network": "ws",
+        "method": "websocket",
         "security": "tls",
         "tlsSettings": {
-          "serverName": "your-domain.com",
-          "allowInsecure": false
+          "serverName": "your-domain.com"
         },
         "wsSettings": {
           "path": "/proxy",
-          "headers": { "Host": "your-domain.com" }
+          "host": "your-domain.com"
         }
       }
     }
   ]
 }
 ```
+
+> **فرمت‌های پذیرفته‌شده:** از Xray-core نسخه‌ی `26.12.22` به بعد، تنظیمات سرور مستقیماً داخل `settings` نوشته می‌شود (مطابق نمونه‌ی بالا). کانفیگ‌های قدیمی که `vnext` یا `servers` دارند هم همچنان پذیرفته می‌شوند و ابزار آن‌ها را هنگام اسکن خودکار تبدیل می‌کند؛ فایل ذخیره‌شده‌ی شما تغییر نمی‌کند. فیلدهای `method` و `network` هر دو پشتیبانی می‌شوند.
 
 **ذخیره و خروج:** `Ctrl+O` → Enter → `Ctrl+X`
 
