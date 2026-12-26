@@ -225,6 +225,7 @@ func main() {
 		resuming      bool
 		existingPRs   []scanner.PingResult
 		skipPingPhase bool
+		gameMode      bool
 	)
 
 	const unfinishedBoxInner = 49
@@ -241,6 +242,9 @@ func main() {
 		modeStr := "Normal (TCP)"
 		if existingCP.Mode == 2 {
 			modeStr = fmt.Sprintf("Xray (%d workers)", existingCP.Workers)
+		}
+		if existingCP.Game {
+			modeStr += " - Game"
 		}
 		scanned := existingCP.ProgressIndex
 		total := existingCP.TotalIPs
@@ -269,6 +273,7 @@ func main() {
 			cp = existingCP
 			mode = cp.Mode
 			workers = cp.Workers
+			gameMode = cp.Game
 			scanPorts = cp.GetPorts()
 			existingPRs = cp.GetPingResults()
 			skipPingPhase = cp.Phase == scanner.PhaseSpeed
@@ -287,6 +292,7 @@ func main() {
 
 	if !resuming {
 		mode = askScanMode()
+		gameMode = readScanGoal(bufio.NewReader(os.Stdin), os.Stdout)
 		workers = 8
 		if mode == 2 {
 			workers = askWorkerCount()
@@ -315,6 +321,9 @@ func main() {
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
 	interrupts := startInterruptHandling(sigChan, func() { signal.Reset(os.Interrupt, syscall.SIGTERM) }, skipPingPhase)
+	if gameMode {
+		interrupts.setSecondPhaseName("game quality test")
+	}
 	stopPingCh := interrupts.pingStop()
 	stopSpeedCh := interrupts.speedStop()
 
@@ -324,7 +333,7 @@ func main() {
 	pingWasStopped := false
 
 	if skipPingPhase {
-		color.New(color.FgCyan).Printf("Resuming at speed test phase with %d responsive %s...\n\n", len(existingPRs), unit)
+		color.New(color.FgCyan).Printf("Resuming at %s phase with %d responsive %s...\n\n", interrupts.secondPhaseName(), len(existingPRs), unit)
 		pingResults = existingPRs
 	} else {
 		ipRanges := config.GetCloudflareRanges()
@@ -343,6 +352,7 @@ func main() {
 			allIPs, seed := scanner.GenerateIPs(ipRanges)
 			scanIPs = allIPs
 			cp = scanner.NewCheckpoint(mode, workers, scanPorts, len(allIPs), seed)
+			cp.Game = gameMode
 			cp.Save()
 			fmt.Println()
 		}
@@ -397,6 +407,13 @@ func main() {
 	}
 
 	fmt.Println()
+	if gameMode {
+		gameReport := scanner.GameTest(stopSpeedCh, pingResults, mode == 2)
+		interrupts.finish()
+		finishGameScan(gameReport, cp, pingResults, startTime, multiPort, mode == 2, sigChan)
+		return
+	}
+
 	var report scanner.SpeedReport
 	if mode == 1 {
 		report = scanner.SpeedTest(stopSpeedCh, pingResults)
