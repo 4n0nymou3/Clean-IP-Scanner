@@ -43,6 +43,7 @@ type Checkpoint struct {
 	Seed          int64           `json:"seed"`
 	PingResults   []cpPingResult  `json:"ping_results"`
 	SavedAt       string          `json:"saved_at"`
+	Game          bool            `json:"game,omitempty"`
 }
 
 type pendingCheckpoint struct {
