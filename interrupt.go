@@ -30,6 +30,7 @@ type interruptController struct {
 	stopPing  chan struct{}
 	stopSpeed chan struct{}
 	release   func()
+	second    string
 }
 
 func newInterruptController(release func()) *interruptController {
@@ -37,7 +38,20 @@ func newInterruptController(release func()) *interruptController {
 		stopPing:  make(chan struct{}),
 		stopSpeed: make(chan struct{}),
 		release:   release,
+		second:    "speed test",
 	}
+}
+
+func (c *interruptController) setSecondPhaseName(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.second = name
+}
+
+func (c *interruptController) secondPhaseName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.second
 }
 
 func (c *interruptController) pingStop() <-chan struct{} {
@@ -109,9 +123,9 @@ func (c *interruptController) listen(signals <-chan os.Signal) {
 		fmt.Println()
 		switch c.handleSignal() {
 		case interruptStopPing:
-			color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping ping phase and proceeding to speed test with IPs found so far...")
+			color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping ping phase and proceeding to " + c.secondPhaseName() + " with IPs found so far...")
 		case interruptStopSpeed:
-			color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping speed test and collecting results...")
+			color.New(color.FgYellow, color.Bold).Println("Interrupt received. Stopping " + c.secondPhaseName() + " and collecting results...")
 			c.release()
 			return
 		default:
