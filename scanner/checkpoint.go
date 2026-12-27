@@ -234,10 +234,15 @@ func (c *Checkpoint) MarkPingDone(allPingResults []PingResult) {
 	c.save()
 }
 
-func (c *Checkpoint) MarkCompleted() {
+func (c *Checkpoint) MarkCompleted() error {
+	completed, phase := c.Completed, c.Phase
 	c.Completed = true
 	c.Phase = PhaseDone
-	c.save()
+	err := c.save()
+	if err != nil {
+		c.Completed, c.Phase = completed, phase
+	}
+	return err
 }
 
 func (c *Checkpoint) RecordSpeedOutcome(reason StopReason) {
