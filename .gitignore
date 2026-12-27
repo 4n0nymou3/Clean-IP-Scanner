@@ -1,5 +1,7 @@
 clean_ips.txt
 clean_ips_list.txt
+game_ips.txt
+game_ips_list.txt
 scan_checkpoint.json
 scan_checkpoint.json.tmp
 *.log
