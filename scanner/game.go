@@ -23,6 +23,7 @@ const (
 	gameProbeAttempts   = 2
 	gameUDPMinReplies   = 4
 	gameUDPMaxCleanLoss = 0.05
+	gameMinSent         = 32
 )
 
 var (
@@ -53,13 +54,21 @@ type GameResult struct {
 	Port     int
 	Sent     int
 	Received int
-	LossRate float64
+	MissRate float64
 	Average  int
 	Jitter   int
 	P95      int
 	Score    int
 	Method   GameMethod
 	UDP      UDPStatus
+	Note     string
+}
+
+func (r GameResult) MissLabel() string {
+	if r.Method == GameMethodUDP {
+		return "Packet loss"
+	}
+	return "Failure rate"
 }
 
 func (r GameResult) Eligible() bool {
@@ -117,6 +126,7 @@ type gameMeasurement struct {
 	samples []gameSample
 	method  GameMethod
 	udp     UDPStatus
+	note    string
 }
 
 type gameProbe func(ctx context.Context, pr PingResult) (gameMeasurement, error)
@@ -158,7 +168,7 @@ var (
 	averagePenalty = []penaltyPoint{{50, 0}, {100, 15}, {200, 35}, {300, 55}, {500, 80}}
 	jitterPenalty  = []penaltyPoint{{5, 0}, {15, 15}, {30, 35}, {60, 70}, {100, 90}}
 	spikePenalty   = []penaltyPoint{{15, 0}, {50, 15}, {100, 30}, {200, 55}, {400, 75}}
-	lossPenalty    = []penaltyPoint{{0, 0}, {2.5, 10}, {5, 25}, {10, 55}, {20, 85}, {30, 100}}
+	missPenalty    = []penaltyPoint{{0, 0}, {2.5, 10}, {5, 25}, {10, 55}, {20, 85}, {30, 100}}
 )
 
 func interpolatePenalty(value float64, points []penaltyPoint) float64 {
@@ -174,16 +184,16 @@ func interpolatePenalty(value float64, points []penaltyPoint) float64 {
 	return points[len(points)-1].penalty
 }
 
-func gameScore(average, jitter, p95, lossPercent float64) int {
+func gameScore(average, jitter, p95, missPercent float64) int {
 	penalty := interpolatePenalty(average, averagePenalty)
 	penalty += interpolatePenalty(jitter, jitterPenalty)
 	penalty += interpolatePenalty(math.Max(0, p95-average), spikePenalty)
-	penalty += interpolatePenalty(lossPercent, lossPenalty)
+	penalty += interpolatePenalty(missPercent, missPenalty)
 	return int(math.Round(math.Max(0, 100-penalty)))
 }
 
 func analyzeGameSamples(pr PingResult, m gameMeasurement) GameResult {
-	res := GameResult{IP: pr.IP, Port: pr.Port, Sent: len(m.samples), LossRate: 1, Method: m.method, UDP: m.udp}
+	res := GameResult{IP: pr.IP, Port: pr.Port, Sent: len(m.samples), MissRate: 1, Method: m.method, UDP: m.udp, Note: m.note}
 	values := make([]float64, 0, len(m.samples))
 	sum, diffSum := 0.0, 0.0
 	for _, s := range m.samples {
@@ -201,7 +211,7 @@ func analyzeGameSamples(pr PingResult, m gameMeasurement) GameResult {
 	if res.Received == 0 {
 		return res
 	}
-	res.LossRate = float64(res.Sent-res.Received) / float64(res.Sent)
+	res.MissRate = float64(res.Sent-res.Received) / float64(res.Sent)
 	jitter := 0.0
 	if res.Received > 1 {
 		jitter = diffSum / float64(res.Received-1)
@@ -212,7 +222,7 @@ func analyzeGameSamples(pr PingResult, m gameMeasurement) GameResult {
 	res.Average = int(math.Round(average))
 	res.Jitter = int(math.Round(jitter))
 	res.P95 = int(math.Round(p95))
-	res.Score = gameScore(average, jitter, p95, res.LossRate*100)
+	res.Score = gameScore(average, jitter, p95, res.MissRate*100)
 	return res
 }
 
@@ -272,8 +282,8 @@ func rankGameResults(results []GameResult) {
 		if a.Score != b.Score {
 			return a.Score > b.Score
 		}
-		if a.LossRate != b.LossRate {
-			return a.LossRate < b.LossRate
+		if a.MissRate != b.MissRate {
+			return a.MissRate < b.MissRate
 		}
 		if a.P95 != b.P95 {
 			return a.P95 < b.P95
