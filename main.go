@@ -410,7 +410,7 @@ func main() {
 	if gameMode {
 		gameReport := scanner.GameTest(stopSpeedCh, pingResults, mode == 2)
 		interrupts.finish()
-		finishGameScan(gameReport, cp, pingResults, startTime, multiPort, mode == 2, sigChan)
+		finishGameScan(gameReport, cp, startTime, multiPort, mode == 2, pingWasStopped, sigChan)
 		return
 	}
 
