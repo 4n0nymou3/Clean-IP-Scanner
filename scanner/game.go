@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"net"
@@ -13,15 +14,38 @@ import (
 )
 
 const (
-	GameResultLimit    = 10
-	gameCandidateLimit = 40
-	gameSamples        = 40
-	gameNoUDPScoreCap  = 49
+	GameResultLimit     = 10
+	GameEligibleScore   = 50
+	gameCandidateLimit  = 40
+	gameSamples         = 40
+	gameDeadAfter       = 8
+	gameErrorLimit      = 5
+	gameProbeAttempts   = 2
+	gameUDPMinReplies   = 4
+	gameUDPMaxCleanLoss = 0.05
 )
 
 var (
 	gameInterval   = 150 * time.Millisecond
 	gameTCPTimeout = 1 * time.Second
+)
+
+type UDPStatus int
+
+const (
+	UDPNotTested UDPStatus = iota
+	UDPWorking
+	UDPDegraded
+	UDPUnsupported
+	UDPUnknown
+)
+
+type GameMethod string
+
+const (
+	GameMethodUDP    GameMethod = "UDP"
+	GameMethodTunnel GameMethod = "TCP-tunnel"
+	GameMethodTCP    GameMethod = "TCP-direct"
 )
 
 type GameResult struct {
@@ -30,19 +54,58 @@ type GameResult struct {
 	Sent     int
 	Received int
 	LossRate float64
-	Ping     int
+	Average  int
 	Jitter   int
 	P95      int
 	Score    int
-	UDP      bool
+	Method   GameMethod
+	UDP      UDPStatus
+}
+
+func (r GameResult) Eligible() bool {
+	return r.Received > 0 && r.Score >= GameEligibleScore
 }
 
 type GameReport struct {
 	Results     []GameResult
+	NoResponse  []PingResult
+	Failed      []PingResult
+	NotTested   []PingResult
+	Screened    []PingResult
 	Candidates  int
-	Tested      int
-	Responded   int
 	Interrupted bool
+	LastError   string
+}
+
+func (r GameReport) Complete() bool {
+	return !r.Interrupted && len(r.Failed) == 0 && len(r.NotTested) == 0
+}
+
+func (r GameReport) Evaluated() int {
+	return len(r.Results) + len(r.NoResponse)
+}
+
+func (r GameReport) Group(udp bool) []GameResult {
+	var group []GameResult
+	for _, res := range r.Results {
+		if (res.Method == GameMethodUDP) == udp {
+			group = append(group, res)
+		}
+	}
+	return group
+}
+
+func (r GameReport) Top(udp bool) []GameResult {
+	var top []GameResult
+	for _, res := range r.Group(udp) {
+		if len(top) >= GameResultLimit {
+			break
+		}
+		if res.Eligible() {
+			top = append(top, res)
+		}
+	}
+	return top
 }
 
 type gameSample struct {
@@ -50,7 +113,13 @@ type gameSample struct {
 	ok  bool
 }
 
-type gameProbe func(stopCh <-chan struct{}, pr PingResult) (samples []gameSample, udp bool)
+type gameMeasurement struct {
+	samples []gameSample
+	method  GameMethod
+	udp     UDPStatus
+}
+
+type gameProbe func(ctx context.Context, pr PingResult) (gameMeasurement, error)
 
 func GameGrade(score int) string {
 	switch {
@@ -58,7 +127,7 @@ func GameGrade(score int) string {
 		return "Excellent"
 	case score >= 70:
 		return "Good"
-	case score >= 50:
+	case score >= GameEligibleScore:
 		return "Fair"
 	default:
 		return "Poor"
@@ -80,39 +149,52 @@ func percentile(sorted []float64, p float64) float64 {
 	return sorted[idx]
 }
 
-func median(sorted []float64) float64 {
-	n := len(sorted)
-	if n == 0 {
-		return 0
-	}
-	if n%2 == 1 {
-		return sorted[n/2]
-	}
-	return (sorted[n/2-1] + sorted[n/2]) / 2
+type penaltyPoint struct {
+	value   float64
+	penalty float64
 }
 
-func gameScore(ping, jitter, p95, lossPercent float64) int {
-	penalty := math.Min(35, math.Max(0, ping-50)*0.15)
-	penalty += math.Min(30, jitter)
-	penalty += math.Min(20, math.Max(0, p95-ping)*0.2)
-	penalty += math.Min(60, lossPercent*6)
+var (
+	averagePenalty = []penaltyPoint{{50, 0}, {100, 15}, {200, 35}, {300, 55}, {500, 80}}
+	jitterPenalty  = []penaltyPoint{{5, 0}, {15, 15}, {30, 35}, {60, 70}, {100, 90}}
+	spikePenalty   = []penaltyPoint{{15, 0}, {50, 15}, {100, 30}, {200, 55}, {400, 75}}
+	lossPenalty    = []penaltyPoint{{0, 0}, {2.5, 10}, {5, 25}, {10, 55}, {20, 85}, {30, 100}}
+)
+
+func interpolatePenalty(value float64, points []penaltyPoint) float64 {
+	if value <= points[0].value {
+		return points[0].penalty
+	}
+	for i := 1; i < len(points); i++ {
+		if value <= points[i].value {
+			from, to := points[i-1], points[i]
+			return from.penalty + (value-from.value)/(to.value-from.value)*(to.penalty-from.penalty)
+		}
+	}
+	return points[len(points)-1].penalty
+}
+
+func gameScore(average, jitter, p95, lossPercent float64) int {
+	penalty := interpolatePenalty(average, averagePenalty)
+	penalty += interpolatePenalty(jitter, jitterPenalty)
+	penalty += interpolatePenalty(math.Max(0, p95-average), spikePenalty)
+	penalty += interpolatePenalty(lossPercent, lossPenalty)
 	return int(math.Round(math.Max(0, 100-penalty)))
 }
 
-func analyzeGameSamples(pr PingResult, samples []gameSample, udp bool) GameResult {
-	res := GameResult{IP: pr.IP, Port: pr.Port, Sent: len(samples), LossRate: 1, UDP: udp}
-	values := make([]float64, 0, len(samples))
-	diffSum := 0.0
-	previous := 0.0
-	for _, s := range samples {
+func analyzeGameSamples(pr PingResult, m gameMeasurement) GameResult {
+	res := GameResult{IP: pr.IP, Port: pr.Port, Sent: len(m.samples), LossRate: 1, Method: m.method, UDP: m.udp}
+	values := make([]float64, 0, len(m.samples))
+	sum, diffSum := 0.0, 0.0
+	for _, s := range m.samples {
 		if !s.ok {
 			continue
 		}
 		v := durationMs(s.rtt)
 		if len(values) > 0 {
-			diffSum += math.Abs(v - previous)
+			diffSum += math.Abs(v - values[len(values)-1])
 		}
-		previous = v
+		sum += v
 		values = append(values, v)
 	}
 	res.Received = len(values)
@@ -124,13 +206,13 @@ func analyzeGameSamples(pr PingResult, samples []gameSample, udp bool) GameResul
 	if res.Received > 1 {
 		jitter = diffSum / float64(res.Received-1)
 	}
+	average := sum / float64(res.Received)
 	sort.Float64s(values)
-	ping := median(values)
 	p95 := percentile(values, 0.95)
-	res.Ping = int(math.Round(ping))
+	res.Average = int(math.Round(average))
 	res.Jitter = int(math.Round(jitter))
 	res.P95 = int(math.Round(p95))
-	res.Score = gameScore(ping, jitter, p95, res.LossRate*100)
+	res.Score = gameScore(average, jitter, p95, res.LossRate*100)
 	return res
 }
 
@@ -167,19 +249,25 @@ func selectGameCandidates(pingResults []PingResult, limit int) []PingResult {
 	return chosen
 }
 
-func capNoUDPScores(results []GameResult) {
-	for i := range results {
-		if !results[i].UDP && results[i].Score > gameNoUDPScoreCap {
-			results[i].Score = gameNoUDPScoreCap
+func screenedOnly(pingResults, candidates []PingResult) []PingResult {
+	selected := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		selected[pingKey(c)] = true
+	}
+	var rest []PingResult
+	for _, r := range uniquePingResults(pingResults) {
+		if !selected[pingKey(r)] {
+			rest = append(rest, r)
 		}
 	}
+	return rest
 }
 
 func rankGameResults(results []GameResult) {
 	sort.SliceStable(results, func(i, j int) bool {
 		a, b := results[i], results[j]
-		if a.UDP != b.UDP {
-			return a.UDP
+		if au, bu := a.Method == GameMethodUDP, b.Method == GameMethodUDP; au != bu {
+			return au
 		}
 		if a.Score != b.Score {
 			return a.Score > b.Score
@@ -187,86 +275,168 @@ func rankGameResults(results []GameResult) {
 		if a.LossRate != b.LossRate {
 			return a.LossRate < b.LossRate
 		}
-		if a.Ping != b.Ping {
-			return a.Ping < b.Ping
+		if a.P95 != b.P95 {
+			return a.P95 < b.P95
 		}
-		return a.Jitter < b.Jitter
+		if a.Jitter != b.Jitter {
+			return a.Jitter < b.Jitter
+		}
+		if a.Average != b.Average {
+			return a.Average < b.Average
+		}
+		return net.JoinHostPort(a.IP.String(), strconv.Itoa(a.Port)) < net.JoinHostPort(b.IP.String(), strconv.Itoa(b.Port))
 	})
 }
 
-func runGameSearch(stopCh <-chan struct{}, candidates []PingResult, probe gameProbe, progress func()) GameReport {
+func runGameSearch(ctx context.Context, candidates []PingResult, probe gameProbe, progress func()) GameReport {
 	report := GameReport{Candidates: len(candidates)}
-	for _, pr := range candidates {
-		if stopRequested(stopCh) {
+	errorStreak := 0
+	next := 0
+	for ; next < len(candidates); next++ {
+		if ctx.Err() != nil || errorStreak >= gameErrorLimit {
 			break
 		}
-		samples, udp := probe(stopCh, pr)
-		if stopRequested(stopCh) {
-			break
+		pr := candidates[next]
+		var measurement gameMeasurement
+		var err error
+		for attempt := 0; attempt < gameProbeAttempts; attempt++ {
+			measurement, err = probe(ctx, pr)
+			if err == nil || ctx.Err() != nil {
+				break
+			}
 		}
-		report.Tested++
-		res := analyzeGameSamples(pr, samples, udp)
-		if res.Received > 0 {
-			report.Results = append(report.Results, res)
+		if err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			errorStreak++
+			report.Failed = append(report.Failed, pr)
+			report.LastError = err.Error()
+		} else {
+			errorStreak = 0
+			res := analyzeGameSamples(pr, measurement)
+			if res.Received > 0 {
+				report.Results = append(report.Results, res)
+			} else {
+				report.NoResponse = append(report.NoResponse, pr)
+			}
 		}
 		if progress != nil {
 			progress()
 		}
 	}
-	report.Interrupted = stopRequested(stopCh)
-	report.Responded = len(report.Results)
+	report.NotTested = append(report.NotTested, candidates[next:]...)
+	report.Interrupted = ctx.Err() != nil && next < len(candidates)
 	rankGameResults(report.Results)
 	return report
 }
 
-func tcpGameProbe(stopCh <-chan struct{}, pr PingResult) ([]gameSample, bool) {
-	address := net.JoinHostPort(pr.IP.String(), strconv.Itoa(speedPortFor(pr.Port)))
+func pause(ctx context.Context, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+}
+
+func sequentialSamples(ctx context.Context, request func() bool) ([]gameSample, error) {
 	samples := make([]gameSample, 0, gameSamples)
+	successes := 0
 	for i := 0; i < gameSamples; i++ {
-		if stopRequested(stopCh) {
-			break
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		start := time.Now()
-		conn, err := net.DialTimeout("tcp", address, gameTCPTimeout)
-		elapsed := time.Since(start)
-		if err == nil {
-			conn.Close()
+		ok := request()
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		samples = append(samples, gameSample{rtt: elapsed, ok: err == nil})
-		if wait := gameInterval - time.Since(start); wait > 0 {
-			time.Sleep(wait)
+		samples = append(samples, gameSample{rtt: time.Since(start), ok: ok})
+		if ok {
+			successes++
+		}
+		if successes == 0 && len(samples) >= gameDeadAfter {
+			return nil, nil
+		}
+		if i < gameSamples-1 {
+			pause(ctx, gameInterval-time.Since(start))
 		}
 	}
-	return samples, false
+	return samples, nil
+}
+
+func tcpGameProbe(ctx context.Context, pr PingResult) (gameMeasurement, error) {
+	address := net.JoinHostPort(pr.IP.String(), strconv.Itoa(speedPortFor(pr.Port)))
+	dialer := net.Dialer{Timeout: gameTCPTimeout}
+	samples, err := sequentialSamples(ctx, func() bool {
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err != nil {
+			return false
+		}
+		conn.Close()
+		return true
+	})
+	return gameMeasurement{samples: samples, method: GameMethodTCP, udp: UDPNotTested}, err
+}
+
+func contextFromStop(stopCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if stopRequested(stopCh) {
+		cancel()
+		return ctx, cancel
+	}
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
 }
 
 func GameTest(stopCh <-chan struct{}, pingResults []PingResult, useXray bool) GameReport {
 	candidates := selectGameCandidates(pingResults, gameCandidateLimit)
 	probe := gameProbe(tcpGameProbe)
-	method := "TCP"
+	method := "TCP connect"
 	if useXray {
 		probe = xrayGameProbe
-		method = "UDP through Xray"
+		method = "UDP through Xray, TCP fallback"
 	}
 
-	color.New(color.FgCyan).Printf("Start game quality test (%s, Candidates: %d, Samples: %d each)\n", method, len(candidates), gameSamples)
+	ctx, cancel := contextFromStop(stopCh)
+	defer cancel()
+
+	color.New(color.FgCyan).Printf("Start game quality test (%s)\n", method)
+	color.New(color.FgCyan).Printf("Candidates: %d, Samples: %d each\n", len(candidates), gameSamples)
 
 	bar := newBar(len(candidates), "     "+strings.Repeat(" ", len(strconv.Itoa(len(pingResults)))), "")
-	report := runGameSearch(stopCh, candidates, probe, func() { bar.grow(1, "") })
-	if report.Interrupted {
-		bar.setTotal(report.Tested)
+	done := 0
+	report := runGameSearch(ctx, candidates, probe, func() {
+		done++
+		bar.grow(1, "")
+	})
+	report.Screened = screenedOnly(pingResults, candidates)
+	if done < len(candidates) {
+		bar.setTotal(done)
 	}
 	bar.done()
 
-	if useXray {
-		capNoUDPScores(report.Results)
-		rankGameResults(report.Results)
-	}
-
 	fmt.Println()
-	color.New(color.FgGreen).Printf("Game quality test completed: %d of %d tested candidates responded\n", report.Responded, report.Tested)
+	color.New(color.FgGreen).Printf("Game quality test: %d of %d evaluated candidates responded\n", len(report.Results), report.Evaluated())
 	if report.Interrupted {
-		color.New(color.FgYellow).Println("Test stopped by user (Ctrl+C), completed results were kept")
+		color.New(color.FgYellow).Printf("Stopped by user (Ctrl+C), %d candidates not tested\n", len(report.NotTested))
+	}
+	if len(report.Failed) > 0 {
+		color.New(color.FgYellow).Printf("%d candidates could not be tested (local error)\n", len(report.Failed))
+		color.New(color.FgYellow).Println("Last error: " + report.LastError)
+		if !report.Interrupted && len(report.NotTested) > 0 {
+			color.New(color.FgYellow).Printf("Stopped after %d errors in a row\n", gameErrorLimit)
+		}
 	}
 	fmt.Println()
 	return report
