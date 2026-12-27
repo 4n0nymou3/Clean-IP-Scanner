@@ -11,6 +11,7 @@ import (
 
 	"github.com/4n0nymou3/Clean-IP-Scanner/scanner"
 	"github.com/4n0nymou3/Clean-IP-Scanner/utils"
+	"github.com/fatih/color"
 )
 
 func TestReadScanGoal(t *testing.T) {
@@ -71,8 +72,8 @@ func gameSandbox(t *testing.T) {
 	t.Setenv("PATH", "")
 }
 
-func finish(report scanner.GameReport, cp *scanner.Checkpoint, pingStopped bool) {
-	finishGameScan(report, cp, time.Now(), false, false, pingStopped, make(chan os.Signal, 1))
+func finish(report scanner.GameReport, cp *scanner.Checkpoint, latency latencyState) {
+	finishGameScan(report, cp, time.Now(), false, false, latency, make(chan os.Signal, 1))
 }
 
 func readFile(t *testing.T, name string) string {
@@ -84,15 +85,66 @@ func readFile(t *testing.T, name string) string {
 	return string(data)
 }
 
-func TestGameLifecycleWithResults(t *testing.T) {
-	gameSandbox(t)
-	good := listeningTarget(t)
-	pings := []scanner.PingResult{good}
-	cp := gameCheckpoint(t, pings)
-	finish(scanner.GameTest(make(chan struct{}), pings, false), cp, false)
-	if scanner.LoadCheckpoint() != nil {
-		t.Fatal("completed scan is still resumable")
+func capture(t *testing.T, action func()) string {
+	t.Helper()
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
 	}
+	stdout, colorOut, noColor := os.Stdout, color.Output, color.NoColor
+	os.Stdout, color.Output, color.NoColor = writer, writer, true
+	collected := make(chan string)
+	go func() {
+		data, _ := io.ReadAll(reader)
+		collected <- string(data)
+	}()
+	defer func() { os.Stdout, color.Output, color.NoColor = stdout, colorOut, noColor }()
+	action()
+	writer.Close()
+	return <-collected
+}
+
+func assertOutcome(t *testing.T, state, output string) {
+	t.Helper()
+	messages := map[string]string{
+		"completed":   "Scan completed successfully!",
+		"interrupted": "Scan stopped by user",
+		"incomplete":  "Scan not finished",
+	}
+	for name, message := range messages {
+		if strings.Contains(output, message) != (name == state) {
+			t.Fatalf("state %s, terminal output:\n%s", state, output)
+		}
+	}
+	for _, file := range []string{utils.GameReportFile, utils.GameListFile} {
+		if content := readFile(t, file); !strings.Contains(content, "tatus: "+state+"\n") {
+			t.Fatalf("%s does not say %s:\n%s", file, state, content)
+		}
+	}
+	checkpoint := scanner.LoadCheckpoint()
+	if (checkpoint == nil) != (state == "completed") {
+		t.Fatalf("state %s, resumable checkpoint: %v", state, checkpoint != nil)
+	}
+	if strings.Contains(output, "Choose Resume") != (state != "completed") {
+		t.Fatalf("state %s, resume hint is wrong:\n%s", state, output)
+	}
+}
+
+func runGame(t *testing.T, stop chan struct{}, pings []scanner.PingResult, cp *scanner.Checkpoint, latency latencyState, xray bool) (scanner.GameReport, string) {
+	t.Helper()
+	var report scanner.GameReport
+	output := capture(t, func() {
+		report = scanner.GameTest(stop, pings, xray)
+		finishGameScan(report, cp, time.Now(), false, xray, latency, make(chan os.Signal, 1))
+	})
+	return report, output
+}
+
+func TestGameStateCompleteWithResults(t *testing.T) {
+	gameSandbox(t)
+	pings := []scanner.PingResult{listeningTarget(t)}
+	_, output := runGame(t, make(chan struct{}), pings, gameCheckpoint(t, pings), latencyDone, false)
+	assertOutcome(t, "completed", output)
 	if !strings.Contains(readFile(t, utils.GameListFile), "127.0.0.1") {
 		t.Fatal("passed IP missing from list")
 	}
@@ -101,86 +153,133 @@ func TestGameLifecycleWithResults(t *testing.T) {
 	}
 }
 
-func TestGameLifecycleWithZeroResults(t *testing.T) {
+func TestGameStateCompleteWithZeroResults(t *testing.T) {
 	gameSandbox(t)
 	os.WriteFile(utils.GameListFile, []byte("9.9.9.9\n"), 0644)
 	pings := []scanner.PingResult{closedTarget(t)}
-	cp := gameCheckpoint(t, pings)
-	report := scanner.GameTest(make(chan struct{}), pings, false)
+	report, output := runGame(t, make(chan struct{}), pings, gameCheckpoint(t, pings), latencyDone, false)
 	if len(report.Results) != 0 {
 		t.Fatalf("expected no results: %+v", report.Results)
 	}
-	finish(report, cp, false)
-	if scanner.LoadCheckpoint() != nil {
-		t.Fatal("zero results left an unfinished checkpoint")
-	}
+	assertOutcome(t, "completed", output)
 	if strings.Contains(readFile(t, utils.GameListFile), "9.9.9.9") {
 		t.Fatal("stale list was kept")
 	}
 }
 
-func TestGameLifecycleStopResumeComplete(t *testing.T) {
+func TestGameStateFailureRateNaming(t *testing.T) {
+	gameSandbox(t)
+	pings := []scanner.PingResult{listeningTarget(t)}
+	_, output := runGame(t, make(chan struct{}), pings, gameCheckpoint(t, pings), latencyDone, false)
+	report := readFile(t, utils.GameReportFile)
+	if !strings.Contains(report, "Failure rate: 0%") || strings.Contains(report, "Packet loss") {
+		t.Fatalf("TCP result is mislabelled:\n%s", report)
+	}
+	if !strings.Contains(output, "Fail ") || strings.Contains(output, "Loss") {
+		t.Fatalf("TCP table is mislabelled:\n%s", output)
+	}
+}
+
+func TestGameStateLatencyStoppedThenResumed(t *testing.T) {
+	gameSandbox(t)
+	pings := []scanner.PingResult{listeningTarget(t)}
+	cp := scanner.NewCheckpoint(1, 8, []int{443}, 10, 1)
+	cp.Game = true
+	cp.ProgressIndex = 4
+	cp.SetPingResults(pings)
+	cp.Save()
+
+	_, output := runGame(t, make(chan struct{}), pings, cp, latencyStopped, false)
+	assertOutcome(t, "interrupted", output)
+
+	saved := scanner.LoadCheckpoint()
+	if !saved.Game || saved.Phase != scanner.PhasePing || saved.ProgressIndex != 4 || len(saved.GetPingResults()) != 1 {
+		t.Fatalf("latency resume data lost: %+v", saved)
+	}
+	saved.ProgressIndex = saved.TotalIPs
+	saved.MarkPingDone(saved.GetPingResults())
+	_, output = runGame(t, make(chan struct{}), saved.GetPingResults(), saved, latencyDone, false)
+	assertOutcome(t, "completed", output)
+}
+
+func TestGameStateQualityStoppedThenResumed(t *testing.T) {
 	gameSandbox(t)
 	first := listeningTarget(t)
 	second := listeningTarget(t)
-	second.IP = &net.IPAddr{IP: net.ParseIP("127.0.0.1")}
 	second.Delay = 2 * time.Millisecond
 	pings := []scanner.PingResult{first, second}
 	cp := gameCheckpoint(t, pings)
 
 	stop := make(chan struct{})
 	time.AfterFunc(8*time.Second, func() { close(stop) })
-	report := scanner.GameTest(stop, pings, false)
+	report, output := runGame(t, stop, pings, cp, latencyDone, false)
 	if !report.Interrupted || len(report.Results) != 1 || len(report.NotTested) != 1 {
 		t.Fatalf("unexpected report: %+v", report)
 	}
-	finish(report, cp, false)
+	assertOutcome(t, "interrupted", output)
 	saved := scanner.LoadCheckpoint()
-	if saved == nil || !saved.Game || saved.Phase != scanner.PhaseSpeed {
+	if !saved.Game || saved.Phase != scanner.PhaseSpeed {
 		t.Fatalf("resume state lost: %+v", saved)
 	}
-	list := readFile(t, utils.GameListFile)
-	if strings.Count(list, "127.0.0.1") != 1 {
-		t.Fatalf("untested IP listed as passed:\n%s", list)
-	}
-	if !strings.Contains(readFile(t, utils.GameReportFile), "Selected but not tested") {
-		t.Fatal("untested IP missing from report")
+	if strings.Count(readFile(t, utils.GameListFile), "127.0.0.1") != 1 {
+		t.Fatal("untested IP listed as passed")
 	}
 
-	resumed := saved.GetPingResults()
-	finish(scanner.GameTest(make(chan struct{}), resumed, false), saved, false)
-	if scanner.LoadCheckpoint() != nil {
-		t.Fatal("resumed scan did not complete")
-	}
+	_, output = runGame(t, make(chan struct{}), saved.GetPingResults(), saved, latencyDone, false)
+	assertOutcome(t, "completed", output)
 }
 
-func TestGameLifecycleKeepsCheckpoint(t *testing.T) {
-	cases := map[string]struct {
-		report      scanner.GameReport
-		pingStopped bool
-	}{
-		"local errors":          {scanner.GameReport{Failed: []scanner.PingResult{target("1.1.1.1", 443)}, Candidates: 1}, false},
-		"stopped with nothing":  {scanner.GameReport{Interrupted: true, NotTested: []scanner.PingResult{target("1.1.1.1", 443)}, Candidates: 1}, false},
-		"latency phase stopped": {scanner.GameReport{NoResponse: []scanner.PingResult{target("1.1.1.1", 443)}, Candidates: 1}, true},
+func brokenCore(t *testing.T, script string) []scanner.PingResult {
+	t.Helper()
+	gameSandbox(t)
+	os.Mkdir("config", 0755)
+	os.Mkdir("xray", 0755)
+	link := "vless://11111111-2222-3333-4444-555555555555@real-host.net:443?type=ws&security=tls&sni=real-host.net&path=%2F"
+	if err := os.WriteFile("config/xray_config.txt", []byte(link), 0600); err != nil {
+		t.Fatal(err)
 	}
-	for name, c := range cases {
+	if script != "" {
+		if err := os.WriteFile("xray/xray", []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pings []scanner.PingResult
+	for i := 1; i <= 8; i++ {
+		pings = append(pings, target(net.IPv4(10, 0, 0, byte(i)).String(), 443))
+	}
+	return pings
+}
+
+func TestGameStateConsecutiveAndXrayErrors(t *testing.T) {
+	for name, script := range map[string]string{"core missing": "", "core exits": "#!/bin/sh\nexit 1\n"} {
 		t.Run(name, func(t *testing.T) {
-			gameSandbox(t)
-			cp := gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
-			finish(c.report, cp, c.pingStopped)
-			if scanner.LoadCheckpoint() == nil {
-				t.Fatal("unfinished checkpoint was lost")
+			pings := brokenCore(t, script)
+			report, output := runGame(t, make(chan struct{}), pings, gameCheckpoint(t, pings), latencyDone, true)
+			if len(report.Failed) != 5 || len(report.NotTested) != 3 {
+				t.Fatalf("failed %d, not tested %d", len(report.Failed), len(report.NotTested))
 			}
+			assertOutcome(t, "incomplete", output)
 		})
 	}
 }
 
-func TestGameLifecycleSaveFailureKeepsCheckpoint(t *testing.T) {
+func TestGameStateLatencyFailureAndEmptyRuns(t *testing.T) {
+	for state, latency := range map[string]latencyState{"incomplete": latencyFailed, "interrupted": latencyStopped, "completed": latencyDone} {
+		t.Run(state, func(t *testing.T) {
+			gameSandbox(t)
+			cp := gameCheckpoint(t, nil)
+			output := capture(t, func() { finish(scanner.GameReport{}, cp, latency) })
+			assertOutcome(t, state, output)
+		})
+	}
+}
+
+func TestGameStateSaveFailure(t *testing.T) {
 	gameSandbox(t)
 	os.Mkdir(utils.GameReportFile, 0755)
 	cp := gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
-	finish(scanner.GameReport{}, cp, false)
-	if scanner.LoadCheckpoint() == nil {
-		t.Fatal("checkpoint completed although results were not saved")
+	output := capture(t, func() { finish(scanner.GameReport{}, cp, latencyDone) })
+	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") {
+		t.Fatalf("checkpoint completed although results were not saved:\n%s", output)
 	}
 }
