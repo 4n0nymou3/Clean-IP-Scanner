@@ -31,7 +31,12 @@ func gameUDPLabel(status scanner.UDPStatus) string {
 	}
 }
 
-func lossPercent(rate float64) string {
+type GameStatus struct {
+	State   string
+	Details []string
+}
+
+func missPercent(rate float64) string {
 	return fmt.Sprintf("%.0f%%", rate*100)
 }
 
@@ -63,7 +68,11 @@ func PrintGameResults(title string, results []scanner.GameResult, showPort bool)
 		c.Printf("%-4s%s%-7s%-6s%-7s%-6s%-6s%-7s\n", rank, address, average, jitter, p95, loss, score, udp)
 	}
 
-	row(color.New(color.FgGreen, color.Bold), "#", "IP", "Port", "Avg", "Jit", "P95", "Loss", "Score", "UDP")
+	missColumn := "Loss"
+	if len(results) > 0 && results[0].Method != scanner.GameMethodUDP {
+		missColumn = "Fail"
+	}
+	row(color.New(color.FgGreen, color.Bold), "#", "IP", "Port", "Avg", "Jit", "P95", missColumn, "Score", "UDP")
 	cyan.Println(strings.Repeat("-", width))
 	for i, r := range results {
 		row(rankColor(i, len(results)),
@@ -73,7 +82,7 @@ func PrintGameResults(title string, results []scanner.GameResult, showPort bool)
 			fmt.Sprintf("%dms", r.Average),
 			fmt.Sprintf("%dms", r.Jitter),
 			fmt.Sprintf("%dms", r.P95),
-			lossPercent(r.LossRate),
+			missPercent(r.MissRate),
 			strconv.Itoa(r.Score),
 			gameUDPLabel(r.UDP))
 	}
@@ -81,9 +90,13 @@ func PrintGameResults(title string, results []scanner.GameResult, showPort bool)
 }
 
 func gameResultLine(r scanner.GameResult, showPort bool) string {
-	return fmt.Sprintf("%s | Method: %s | UDP: %s | Sent: %d | Recv: %d | Loss: %s | Avg: %dms | Jitter: %dms | P95: %dms | Score: %d (%s)",
-		endpoint(r.IP, r.Port, showPort), r.Method, gameUDPLabel(r.UDP), r.Sent, r.Received, lossPercent(r.LossRate),
+	line := fmt.Sprintf("%s | Method: %s | UDP: %s | Sent: %d | Recv: %d | %s: %s | Avg: %dms | Jitter: %dms | P95: %dms | Score: %d (%s)",
+		endpoint(r.IP, r.Port, showPort), r.Method, gameUDPLabel(r.UDP), r.Sent, r.Received, r.MissLabel(), missPercent(r.MissRate),
 		r.Average, r.Jitter, r.P95, r.Score, scanner.GameGrade(r.Score))
+	if r.Note != "" {
+		line += " | Note: " + r.Note
+	}
+	return line
 }
 
 func gameEndpoints(results []scanner.PingResult, showPort bool) []string {
@@ -104,19 +117,19 @@ func writeSection(b *strings.Builder, title string, lines []string) {
 	}
 }
 
-func SaveGameResults(report scanner.GameReport, reportFile, listFile string, showPort bool) error {
+func SaveGameResults(report scanner.GameReport, status GameStatus, reportFile, listFile string, showPort bool) error {
 	var full, list strings.Builder
 	now := time.Now().Format("2006-01-02 15:04:05")
 
 	full.WriteString("# Clean IP Scanner - Game mode report\n")
 	fmt.Fprintf(&full, "# Generated at: %s\n", now)
-	if report.Complete() {
-		full.WriteString("# Status: complete\n")
-	} else {
-		full.WriteString("# Status: partial (some candidates were not tested)\n")
+	fmt.Fprintf(&full, "# Status: %s\n", status.State)
+	for _, detail := range status.Details {
+		fmt.Fprintf(&full, "# %s\n", detail)
 	}
 
 	list.WriteString("# Game mode IPs that passed the quality test (score 50 or higher)\n")
+	fmt.Fprintf(&list, "# Scan status: %s\n", status.State)
 
 	for _, group := range []struct {
 		udp   bool
