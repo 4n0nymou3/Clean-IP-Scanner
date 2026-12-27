@@ -39,6 +39,7 @@ const (
 	scanCompleted scanEnd = iota
 	scanStoppedByUser
 	scanEndedEarly
+	scanIncomplete
 )
 
 func scanEndFor(reason scanner.StopReason) scanEnd {
@@ -59,6 +60,8 @@ func printScanStats(elapsed time.Duration, end scanEnd) {
 	switch end {
 	case scanStoppedByUser:
 		color.New(color.FgYellow, color.Bold).Println(utils.CenterText(statsBoxWidth, "Scan stopped by user"))
+	case scanIncomplete:
+		color.New(color.FgYellow, color.Bold).Println(utils.CenterText(statsBoxWidth, "Scan not finished"))
 	case scanEndedEarly:
 		color.New(color.FgYellow, color.Bold).Println(utils.CenterText(statsBoxWidth, "Scan ended early"))
 	default:
@@ -320,7 +323,8 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	interrupts := startInterruptHandling(sigChan, func() { signal.Reset(os.Interrupt, syscall.SIGTERM) }, skipPingPhase)
+	cleanupOnHangup()
+	interrupts := startInterruptHandling(sigChan, forceQuitOnNextSignal, skipPingPhase)
 	if gameMode {
 		interrupts.setSecondPhaseName("game quality test")
 	}
@@ -357,7 +361,7 @@ func main() {
 			fmt.Println()
 		}
 
-		if len(scanIPs) == 0 {
+		if len(scanIPs) == 0 && len(existingPRs) == 0 {
 			color.New(color.FgRed, color.Bold).Println("No IPs to scan!")
 			fmt.Println()
 			color.New(color.FgYellow).Println("Check config/ip_ranges.txt — all entries may have been skipped.")
@@ -365,6 +369,7 @@ func main() {
 			os.Exit(1)
 		}
 
+		startIndex := cp.ProgressIndex
 		var newPingResults []scanner.PingResult
 		if mode == 1 {
 			newPingResults = scanner.PingIPs(stopPingCh, scanIPs, cp, existingPRs)
@@ -382,7 +387,19 @@ func main() {
 				cp.SetPingResults(pingResults)
 				cp.Save()
 			}
+			if gameMode {
+				finishGameScan(scanner.GameReport{}, cp, startTime, scanner.MultiPort(), mode == 2, latencyStopped, sigChan)
+				return
+			}
 			printScanStats(elapsed, scanStoppedByUser)
+			return
+		}
+
+		if gameMode && mode == 2 && !pingWasStopped && len(pingResults) == 0 && scanner.XrayCoreNeverRan() {
+			cp.ProgressIndex = startIndex
+			cp.SetPingResults(pingResults)
+			cp.Save()
+			finishGameScan(scanner.GameReport{}, cp, startTime, scanner.MultiPort(), true, latencyFailed, sigChan)
 			return
 		}
 
@@ -392,6 +409,10 @@ func main() {
 			color.New(color.FgYellow).Println("Try running again. Network conditions may vary.")
 			elapsed := time.Since(startTime)
 			scanner.DeleteCheckpoint()
+			if gameMode {
+				finishGameScan(scanner.GameReport{}, nil, startTime, scanner.MultiPort(), mode == 2, latencyDone, sigChan)
+				return
+			}
 			printScanStats(elapsed, scanCompleted)
 			return
 		}
@@ -410,7 +431,11 @@ func main() {
 	if gameMode {
 		gameReport := scanner.GameTest(stopSpeedCh, pingResults, mode == 2)
 		interrupts.finish()
-		finishGameScan(gameReport, cp, startTime, multiPort, mode == 2, pingWasStopped, sigChan)
+		latency := latencyDone
+		if pingWasStopped {
+			latency = latencyStopped
+		}
+		finishGameScan(gameReport, cp, startTime, multiPort, mode == 2, latency, sigChan)
 		return
 	}
 
