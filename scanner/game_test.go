@@ -42,10 +42,18 @@ func fastGameTimings(t *testing.T) {
 	})
 }
 
+func stunMessage(request []byte) []byte {
+	message := append([]byte(nil), request[:stunHeaderSize]...)
+	binary.BigEndian.PutUint16(message, stunResponseType)
+	binary.BigEndian.PutUint16(message[2:], 12)
+	return append(message, 0x00, 0x20, 0x00, 0x08, 0, 1, 0x11, 0x22, 1, 2, 3, 4)
+}
+
 type fakeSocks struct {
 	refuseUDP bool
 	stun      func(host string, seq int) string
 	httpAddr  string
+	associate func(net.Conn)
 }
 
 func (f fakeSocks) start(t *testing.T) *xraySocksInfo {
@@ -90,6 +98,10 @@ func (f fakeSocks) serve(conn net.Conn, relayPort int) {
 		return
 	}
 	if request[1] == 3 {
+		if f.associate != nil {
+			f.associate(conn)
+			return
+		}
 		if f.refuseUDP {
 			conn.Write([]byte{5, 7, 0, 1, 0, 0, 0, 0, 0, 0})
 			return
@@ -133,8 +145,7 @@ func (f fakeSocks) serveUDP(relay *net.UDPConn) {
 		}
 		offset := 7 + int(buffer[4])
 		response := append([]byte(nil), buffer[:offset]...)
-		message := append([]byte(nil), buffer[offset:n]...)
-		binary.BigEndian.PutUint16(message, stunResponseType)
+		message := stunMessage(buffer[offset:n])
 		switch action {
 		case "badid":
 			message[10] ^= 0xff
@@ -195,7 +206,11 @@ func TestUDPStatusThroughSocks(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			samples, status := udpGameSamples(context.Background(), c.socks.start(t))
+			outcome, err := udpGameSamples(context.Background(), c.socks.start(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			samples, status := outcome.samples, outcome.status
 			if status != c.status || receivedCount(samples) != c.received {
 				t.Fatalf("status %v received %d, want %v %d", status, receivedCount(samples), c.status, c.received)
 			}
@@ -228,7 +243,11 @@ func TestUDPTimeoutCountsLateRepliesAsLost(t *testing.T) {
 		}
 		return "reply"
 	}}.start(t)
-	samples, status := udpGameSamples(context.Background(), info)
+	outcome, err := udpGameSamples(context.Background(), info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, status := outcome.samples, outcome.status
 	if len(samples) != gameSamples || samples[0].ok || receivedCount(samples) != gameSamples-1 || status != UDPWorking {
 		t.Fatalf("late reply handling: %d samples, %d received", len(samples), receivedCount(samples))
 	}
@@ -312,7 +331,7 @@ func TestSequentialSamplesStopsDeadTarget(t *testing.T) {
 
 func TestAnalyzeGameSamples(t *testing.T) {
 	res := analyzeGameSamples(gamePing("1.1.1.1", 443, 0), gameMeasurement{samples: []gameSample{okSample(100), okSample(120), {}, okSample(110)}})
-	if res.Sent != 4 || res.Received != 3 || res.LossRate != 0.25 || res.Average != 110 || res.Jitter != 15 || res.P95 != 120 {
+	if res.Sent != 4 || res.Received != 3 || res.MissRate != 0.25 || res.Average != 110 || res.Jitter != 15 || res.P95 != 120 {
 		t.Fatalf("unexpected result: %+v", res)
 	}
 }
