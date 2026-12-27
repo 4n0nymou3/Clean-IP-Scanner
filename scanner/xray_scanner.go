@@ -1,7 +1,6 @@
 package scanner
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -12,12 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/fatih/color"
@@ -140,6 +137,12 @@ var urlPlaceholders = []string{
 
 var jsonPlaceholders = []string{
 	"your-uuid-here", "ip_placeholder", "your-domain.com",
+}
+
+func XrayCoreNeverRan() bool {
+	xrayDiagMu.Lock()
+	defer xrayDiagMu.Unlock()
+	return xrayDiagConfigError+xrayDiagStartupTimeout > 0 && xrayDiagHTTPError+xrayDiagWrongStatus == 0
 }
 
 func resetXrayDiag() {
@@ -731,6 +734,7 @@ func writeTempConfig(cfg map[string]interface{}) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %v", err)
 	}
+	rememberTempConfig(tempFile.Name())
 	if _, err := tempFile.Write(data); err != nil {
 		tempFile.Close()
 		os.Remove(tempFile.Name())
@@ -979,19 +983,13 @@ func SelfTestXray() error {
 		return fmt.Errorf("Failed to write self-test config: %v", err)
 	}
 	defer os.Remove(cfgPath)
-	cmd := exec.Command("./xray/xray", "run", "-c", cfgPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var out bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	if err := cmd.Start(); err != nil {
+	var out lockedBuffer
+	core, err := startXrayProcess("./xray/xray", cfgPath, &out, &out)
+	if err != nil {
 		return fmt.Errorf("Failed to start core binary. Make sure it exists at ./xray/xray and is executable.\nError: %v", err)
 	}
 	err = waitForSocksReady(testPort, 6*time.Second)
-	if cmd.Process != nil {
-		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		cmd.Wait()
-	}
+	core.stop()
 	if err != nil {
 		errOutput := strings.TrimSpace(out.String())
 		if errOutput != "" {
@@ -1022,25 +1020,15 @@ func testIPViaXray(ip *net.IPAddr, port int) (recv int, totalDelay time.Duration
 		return
 	}
 	defer os.Remove(configPath)
-	cmd := exec.Command("./xray/xray", "run", "-c", configPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stderrBuf bytes.Buffer
-	cmd.Stdout = io.Discard
-	cmd.Stderr = &stderrBuf
-	if err := cmd.Start(); err != nil {
+	var stderrBuf lockedBuffer
+	core, err := startXrayProcess("./xray/xray", configPath, io.Discard, &stderrBuf)
+	if err != nil {
 		recordDiag("configError", label, fmt.Sprintf("start core: %v", err))
 		return
 	}
-	exited := make(chan struct{})
-	go func() {
-		cmd.Wait()
-		close(exited)
-	}()
+	exited := core.exited
 	defer func() {
-		if cmd.Process != nil {
-			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		<-exited
+		core.stop()
 		time.Sleep(xrayKillSleep)
 	}()
 	if coreExited, err := waitForSocksOrExit(socksPort, xraySocksReadyTimeout, exited); err != nil {
