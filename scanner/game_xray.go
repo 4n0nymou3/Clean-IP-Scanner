@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -24,14 +25,23 @@ const (
 	stunRequestType  = 0x0001
 	stunResponseType = 0x0101
 	stunHeaderSize   = 20
-	gameWarmupTries  = 2
+	gameWarmupRounds = 2
 )
 
 var (
 	gameUDPTimeout    = 2 * time.Second
 	gameWarmupTimeout = 3 * time.Second
 	gameStunServers   = []string{"stun.cloudflare.com:3478", "stun.l.google.com:19302"}
+	gameXrayBinary    = "./xray/xray"
 )
+
+type socksRefusedError struct {
+	code byte
+}
+
+func (e socksRefusedError) Error() string {
+	return fmt.Sprintf("socks UDP associate refused with code %d", e.code)
+}
 
 type udpTunnel struct {
 	control net.Conn
@@ -114,17 +124,20 @@ func socksHandshake(control net.Conn, info *xraySocksInfo) (string, int, error) 
 		return "", 0, err
 	}
 	if head[1] != 0 {
-		return "", 0, fmt.Errorf("socks UDP associate failed with code %d", head[1])
+		return "", 0, socksRefusedError{code: head[1]}
 	}
 	return readSocksAddress(control, head[3])
 }
 
-func openUDPTunnel(info *xraySocksInfo) (*udpTunnel, error) {
+func openUDPTunnel(ctx context.Context, info *xraySocksInfo) (*udpTunnel, error) {
 	server := net.JoinHostPort(info.Address, strconv.Itoa(info.Port))
-	control, err := net.DialTimeout("tcp", server, gameWarmupTimeout)
+	dialer := net.Dialer{Timeout: gameWarmupTimeout}
+	control, err := dialer.DialContext(ctx, "tcp", server)
 	if err != nil {
 		return nil, err
 	}
+	stop := context.AfterFunc(ctx, func() { control.Close() })
+	defer stop()
 	control.SetDeadline(time.Now().Add(gameWarmupTimeout))
 	host, port, err := socksHandshake(control, info)
 	if err != nil {
@@ -183,6 +196,7 @@ func parseStunReply(datagram []byte) ([12]byte, bool) {
 	message := datagram[len(datagram)-r.Len():]
 	if len(message) < stunHeaderSize ||
 		binary.BigEndian.Uint16(message) != stunResponseType ||
+		int(binary.BigEndian.Uint16(message[2:])) != len(message)-stunHeaderSize ||
 		binary.BigEndian.Uint32(message[4:]) != stunMagicCookie {
 		return id, false
 	}
@@ -190,34 +204,50 @@ func parseStunReply(datagram []byte) ([12]byte, bool) {
 	return id, true
 }
 
-func (t *udpTunnel) warmUp(stopCh <-chan struct{}, server string) bool {
-	buffer := make([]byte, 2048)
-	for i := 0; i < gameWarmupTries; i++ {
-		if stopRequested(stopCh) {
-			return false
-		}
-		packet, id, err := buildStunDatagram(server)
-		if err != nil {
-			return false
-		}
-		if _, err := t.conn.Write(packet); err != nil {
-			return false
-		}
-		t.conn.SetReadDeadline(time.Now().Add(gameWarmupTimeout))
-		for {
-			n, err := t.conn.Read(buffer)
-			if err != nil {
-				break
-			}
-			if got, ok := parseStunReply(buffer[:n]); ok && got == id {
-				return true
-			}
-		}
-	}
-	return false
+func isTimeout(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
-func (t *udpTunnel) measure(stopCh <-chan struct{}, server string) []gameSample {
+func (t *udpTunnel) warmUp(ctx context.Context, servers []string) int {
+	stop := context.AfterFunc(ctx, func() { t.conn.SetReadDeadline(time.Now()) })
+	defer stop()
+	buffer := make([]byte, 2048)
+	sent := make(map[[12]byte]int)
+	for round := 0; round < gameWarmupRounds; round++ {
+		for index, server := range servers {
+			packet, id, err := buildStunDatagram(server)
+			if err != nil {
+				continue
+			}
+			sent[id] = index
+			t.conn.Write(packet)
+		}
+		deadline := time.Now().Add(gameWarmupTimeout)
+		t.conn.SetReadDeadline(deadline)
+		for ctx.Err() == nil && time.Now().Before(deadline) {
+			n, err := t.conn.Read(buffer)
+			if err != nil {
+				if isTimeout(err) || errors.Is(err, net.ErrClosed) {
+					break
+				}
+				pause(ctx, 50*time.Millisecond)
+				continue
+			}
+			if id, ok := parseStunReply(buffer[:n]); ok {
+				if index, known := sent[id]; known {
+					return index
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return -1
+}
+
+func (t *udpTunnel) measure(ctx context.Context, server string) []gameSample {
 	var mu sync.Mutex
 	samples := make([]gameSample, 0, gameSamples)
 	sentAt := make([]time.Time, 0, gameSamples)
@@ -227,13 +257,22 @@ func (t *udpTunnel) measure(stopCh <-chan struct{}, server string) []gameSample 
 	t.conn.SetReadDeadline(time.Time{})
 	done := make(chan struct{})
 	allAnswered := make(chan struct{})
+	quit := make(chan struct{})
 	go func() {
 		defer close(done)
 		buffer := make([]byte, 2048)
 		for {
 			n, err := t.conn.Read(buffer)
 			if err != nil {
-				return
+				if isTimeout(err) || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				select {
+				case <-quit:
+					return
+				case <-time.After(10 * time.Millisecond):
+					continue
+				}
 			}
 			id, ok := parseStunReply(buffer[:n])
 			if !ok {
@@ -242,8 +281,7 @@ func (t *udpTunnel) measure(stopCh <-chan struct{}, server string) []gameSample 
 			mu.Lock()
 			if index, found := pending[id]; found {
 				delete(pending, id)
-				rtt := time.Since(sentAt[index])
-				if rtt <= gameUDPTimeout {
+				if rtt := time.Since(sentAt[index]); rtt <= gameUDPTimeout {
 					samples[index] = gameSample{rtt: rtt, ok: true}
 				}
 				answered++
@@ -257,7 +295,7 @@ func (t *udpTunnel) measure(stopCh <-chan struct{}, server string) []gameSample 
 
 	ticker := time.NewTicker(gameInterval)
 	defer ticker.Stop()
-	for i := 0; i < gameSamples; i++ {
+	for i := 0; i < gameSamples && ctx.Err() == nil; i++ {
 		packet, id, err := buildStunDatagram(server)
 		if err != nil {
 			break
@@ -269,53 +307,93 @@ func (t *udpTunnel) measure(stopCh <-chan struct{}, server string) []gameSample 
 		mu.Unlock()
 		t.conn.Write(packet)
 		select {
-		case <-stopCh:
-			i = gameSamples
+		case <-ctx.Done():
 		case <-ticker.C:
 		}
 	}
 
+	wait := time.NewTimer(gameUDPTimeout)
+	defer wait.Stop()
 	select {
 	case <-allAnswered:
-	case <-stopCh:
-	case <-time.After(gameUDPTimeout):
+	case <-ctx.Done():
+	case <-wait.C:
 	}
+	close(quit)
 	t.conn.SetReadDeadline(time.Now())
 	<-done
 	return samples
 }
 
-func udpGameSamples(stopCh <-chan struct{}, info *xraySocksInfo) []gameSample {
-	for _, server := range gameStunServers {
-		tunnel, err := openUDPTunnel(info)
-		if err != nil {
-			return nil
+func receivedCount(samples []gameSample) int {
+	count := 0
+	for _, s := range samples {
+		if s.ok {
+			count++
 		}
-		if !tunnel.warmUp(stopCh, server) {
-			tunnel.close()
-			continue
-		}
-		samples := tunnel.measure(stopCh, server)
-		tunnel.close()
-		return samples
 	}
-	return nil
+	return count
 }
 
-func tunnelGameSamples(stopCh <-chan struct{}, info *xraySocksInfo) []gameSample {
+func classifyUDP(samples []gameSample) UDPStatus {
+	received := receivedCount(samples)
+	if received < gameUDPMinReplies {
+		return UDPUnknown
+	}
+	if float64(len(samples)-received)/float64(len(samples)) <= gameUDPMaxCleanLoss {
+		return UDPWorking
+	}
+	return UDPDegraded
+}
+
+func udpGameSamples(ctx context.Context, info *xraySocksInfo) ([]gameSample, UDPStatus) {
+	servers := append([]string(nil), gameStunServers...)
+	var best []gameSample
+	for len(servers) > 0 && ctx.Err() == nil {
+		tunnel, err := openUDPTunnel(ctx, info)
+		if err != nil {
+			var refused socksRefusedError
+			if errors.As(err, &refused) {
+				return nil, UDPUnsupported
+			}
+			break
+		}
+		index := tunnel.warmUp(ctx, servers)
+		if index < 0 {
+			tunnel.close()
+			break
+		}
+		samples := tunnel.measure(ctx, servers[index])
+		tunnel.close()
+		if receivedCount(samples) > receivedCount(best) {
+			best = samples
+		}
+		if receivedCount(best) >= gameUDPMinReplies {
+			break
+		}
+		servers = append(servers[:index], servers[index+1:]...)
+	}
+	return best, classifyUDP(best)
+}
+
+func tunnelGameSamples(ctx context.Context, info *xraySocksInfo) ([]gameSample, error) {
 	client, err := makeTestHTTPClient(info, gameWarmupTimeout)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	transport, ok := client.Transport.(*http.Transport)
 	if !ok {
-		return nil
+		return nil, errors.New("unexpected HTTP transport")
 	}
 	transport.DisableKeepAlives = false
 	defer transport.CloseIdleConnections()
 
 	request := func() bool {
-		resp, err := client.Get(gameURL)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, gameURL, nil)
+		if err != nil {
+			return false
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			return false
 		}
@@ -324,23 +402,10 @@ func tunnelGameSamples(stopCh <-chan struct{}, info *xraySocksInfo) []gameSample
 		return resp.StatusCode == 200 || resp.StatusCode == 204
 	}
 	if !request() {
-		return nil
+		return nil, ctx.Err()
 	}
 	client.Timeout = gameUDPTimeout
-
-	samples := make([]gameSample, 0, gameSamples)
-	for i := 0; i < gameSamples; i++ {
-		if stopRequested(stopCh) {
-			break
-		}
-		start := time.Now()
-		success := request()
-		samples = append(samples, gameSample{rtt: time.Since(start), ok: success})
-		if wait := gameInterval - time.Since(start); wait > 0 {
-			time.Sleep(wait)
-		}
-	}
-	return samples
+	return sequentialSamples(ctx, request)
 }
 
 func enableUDPInbound(path string) error {
@@ -374,25 +439,60 @@ func enableUDPInbound(path string) error {
 	return os.WriteFile(path, updated, 0600)
 }
 
-func xrayGameProbe(stopCh <-chan struct{}, pr PingResult) ([]gameSample, bool) {
+func waitForGameCore(ctx context.Context, port int, exited <-chan struct{}) error {
+	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	dialer := net.Dialer{Timeout: 100 * time.Millisecond}
+	deadline := time.Now().Add(xraySocksReadyTimeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-exited:
+			return errors.New("Xray core exited before it was ready")
+		default:
+		}
+		conn, err := dialer.DialContext(ctx, "tcp", address)
+		if err == nil {
+			conn.Close()
+			return nil
+		}
+		pause(ctx, 50*time.Millisecond)
+	}
+	return fmt.Errorf("Xray core not ready after %v", xraySocksReadyTimeout)
+}
+
+func measureThroughSocks(ctx context.Context, info *xraySocksInfo) (gameMeasurement, error) {
+	samples, status := udpGameSamples(ctx, info)
+	if err := ctx.Err(); err != nil {
+		return gameMeasurement{}, err
+	}
+	if status == UDPWorking || status == UDPDegraded {
+		return gameMeasurement{samples: samples, method: GameMethodUDP, udp: status}, nil
+	}
+	samples, err := tunnelGameSamples(ctx, info)
+	return gameMeasurement{samples: samples, method: GameMethodTunnel, udp: status}, err
+}
+
+func xrayGameProbe(ctx context.Context, pr PingResult) (gameMeasurement, error) {
+	var none gameMeasurement
 	socksPort, err := findFreePort()
 	if err != nil {
-		return nil, false
+		return none, err
 	}
 	configPath, socksInfo, err := createTempConfigWithIP(pr.IP.String(), socksPort, pr.Port)
 	if err != nil {
-		return nil, false
+		return none, fmt.Errorf("build config: %w", err)
 	}
 	defer os.Remove(configPath)
 	if err := enableUDPInbound(configPath); err != nil {
-		return nil, false
+		return none, fmt.Errorf("build config: %w", err)
 	}
-	cmd := exec.Command("./xray/xray", "run", "-c", configPath)
+	cmd := exec.Command(gameXrayBinary, "run", "-c", configPath)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
-		return nil, false
+		return none, fmt.Errorf("start core: %w", err)
 	}
 	exited := make(chan struct{})
 	go func() {
@@ -404,15 +504,17 @@ func xrayGameProbe(stopCh <-chan struct{}, pr PingResult) ([]gameSample, bool) {
 		<-exited
 		time.Sleep(xrayKillSleep)
 	}()
-	if _, err := waitForSocksOrExit(socksPort, xraySocksReadyTimeout, exited); err != nil {
-		return nil, false
+	if err := waitForGameCore(ctx, socksPort, exited); err != nil {
+		return none, err
 	}
-
-	udpSamples := udpGameSamples(stopCh, socksInfo)
-	for _, s := range udpSamples {
-		if s.ok {
-			return udpSamples, true
-		}
+	measurement, err := measureThroughSocks(ctx, socksInfo)
+	if err != nil {
+		return none, err
 	}
-	return tunnelGameSamples(stopCh, socksInfo), false
+	select {
+	case <-exited:
+		return none, errors.New("Xray core exited during the test")
+	default:
+	}
+	return measurement, nil
 }
