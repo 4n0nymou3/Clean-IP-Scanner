@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/4n0nymou3/Clean-IP-Scanner/scanner"
@@ -66,36 +67,108 @@ func showGameResults(report scanner.GameReport, multiPort, xray bool) {
 	fmt.Println()
 }
 
-func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime time.Time, multiPort, xray, pingStopped bool, sigChan chan os.Signal) {
-	elapsed := time.Since(startTime)
-	end := scanCompleted
+type latencyState int
+
+const (
+	latencyDone latencyState = iota
+	latencyStopped
+	latencyFailed
+)
+
+func forceQuitOnNextSignal() {
+	force := make(chan os.Signal, 4)
+	signal.Notify(force, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-force
+		scanner.ShutdownXray()
+		os.Exit(130)
+	}()
+}
+
+func cleanupOnHangup() {
+	if signal.Ignored(syscall.SIGHUP) {
+		return
+	}
+	hangup := make(chan os.Signal, 1)
+	signal.Notify(hangup, syscall.SIGHUP)
+	go func() {
+		<-hangup
+		scanner.ShutdownXray()
+		os.Exit(129)
+	}()
+}
+
+func gameScanEnd(report scanner.GameReport, latency latencyState) scanEnd {
+	switch {
+	case latency == latencyStopped || report.Interrupted:
+		return scanStoppedByUser
+	case latency == latencyFailed || !report.Complete():
+		return scanIncomplete
+	default:
+		return scanCompleted
+	}
+}
+
+func gameStatus(report scanner.GameReport, end scanEnd, latency latencyState) utils.GameStatus {
+	status := utils.GameStatus{State: "completed"}
+	switch end {
+	case scanStoppedByUser:
+		status.State = "interrupted"
+	case scanIncomplete:
+		status.State = "incomplete"
+	}
+	switch latency {
+	case latencyStopped:
+		status.Details = append(status.Details, "Latency screening was stopped before all IPs were scanned")
+	case latencyFailed:
+		status.Details = append(status.Details, "Latency screening failed: the Xray core did not run")
+	}
 	if report.Interrupted {
-		end = scanStoppedByUser
+		status.Details = append(status.Details, "Quality test was stopped by the user")
 	}
+	if len(report.Failed) > 0 {
+		status.Details = append(status.Details, fmt.Sprintf("%d candidates failed with a local error: %s", len(report.Failed), report.LastError))
+	}
+	if len(report.NotTested) > 0 {
+		status.Details = append(status.Details, fmt.Sprintf("%d candidates were not tested", len(report.NotTested)))
+	}
+	return status
+}
 
-	complete := report.Complete() && !pingStopped
-	saved := false
+func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime time.Time, multiPort, xray bool, latency latencyState, sigChan chan os.Signal) {
+	elapsed := time.Since(startTime)
+	end := gameScanEnd(report, latency)
 
-	if !report.Complete() && report.Evaluated() == 0 {
-		color.New(color.FgRed, color.Bold).Println("No candidate was evaluated, result files were not changed.")
-	} else {
-		showGameResults(report, multiPort, xray)
-		if err := utils.SaveGameResults(report, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
+	showGameResults(report, multiPort, xray)
+
+	save := func(status utils.GameStatus) bool {
+		if err := utils.SaveGameResults(report, status, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
 			color.New(color.FgRed).Printf("Error saving results: %v\n", err)
-			complete = false
-		} else {
-			saved = true
-			color.New(color.FgGreen).Println("Full report saved to " + utils.GameReportFile)
-			color.New(color.FgGreen).Println("Passed IPs saved to " + utils.GameListFile)
+			return false
+		}
+		return true
+	}
+	saved := save(gameStatus(report, end, latency))
+	if !saved && end == scanCompleted {
+		end = scanIncomplete
+	}
+
+	if end == scanCompleted && cp != nil {
+		if err := cp.MarkCompleted(); err != nil {
+			color.New(color.FgRed).Printf("Error updating checkpoint: %v\n", err)
+			end = scanIncomplete
+			status := gameStatus(report, end, latency)
+			status.Details = append(status.Details, "The checkpoint could not be updated")
+			saved = save(status)
 		}
 	}
 
-	if cp != nil {
-		if complete {
-			cp.MarkCompleted()
-		} else {
-			color.New(color.FgYellow).Println("Scan is not finished. Choose Resume on the next run to continue.")
-		}
+	if saved {
+		color.New(color.FgGreen).Println("Full report saved to " + utils.GameReportFile)
+		color.New(color.FgGreen).Println("Passed IPs saved to " + utils.GameListFile)
+	}
+	if end != scanCompleted && cp != nil {
+		color.New(color.FgYellow).Println("Scan is not finished. Choose Resume on the next run to continue.")
 	}
 
 	if saved {
