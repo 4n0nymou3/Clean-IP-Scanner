@@ -35,65 +35,72 @@ func readScanGoal(reader *bufio.Reader, out io.Writer) bool {
 	}
 }
 
-func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, pingResults []scanner.PingResult, startTime time.Time, multiPort, xray bool, sigChan chan os.Signal) {
+func showGameResults(report scanner.GameReport, multiPort, xray bool) {
+	udpTop := report.Top(true)
+	tcpTop := report.Top(false)
+
+	if len(udpTop) > 0 {
+		utils.PrintGameResults("BEST IPs FOR GAMING (UDP)", udpTop, multiPort)
+	}
+	if len(tcpTop) > 0 {
+		if xray {
+			fmt.Println()
+			color.New(color.FgYellow).Println("The table below was measured over TCP, not UDP.")
+			color.New(color.FgYellow).Println("Do not compare its scores with UDP scores.")
+		}
+		utils.PrintGameResults("TCP MEASUREMENTS", tcpTop, multiPort)
+	}
+
+	if len(udpTop)+len(tcpTop) == 0 {
+		color.New(color.FgRed, color.Bold).Println("No IP passed the game quality test.")
+	} else {
+		color.New(color.FgWhite).Println("Score: 85+ Excellent, 70+ Good, 50+ Fair")
+	}
+
+	if xray && len(report.Results) > 0 && len(report.Group(true)) == 0 {
+		fmt.Println()
+		color.New(color.FgYellow, color.Bold).Println("UDP could not be measured on any IP.")
+		color.New(color.FgYellow).Println("Your server may not pass UDP, or the test servers")
+		color.New(color.FgYellow).Println("were unreachable. This test cannot tell which.")
+	}
+	fmt.Println()
+}
+
+func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime time.Time, multiPort, xray, pingStopped bool, sigChan chan os.Signal) {
 	elapsed := time.Since(startTime)
 	end := scanCompleted
 	if report.Interrupted {
 		end = scanStoppedByUser
 	}
 
-	if len(report.Results) == 0 {
-		color.New(color.FgRed, color.Bold).Println("No game results were collected.")
-		if cp != nil {
-			color.New(color.FgYellow).Println("Progress was kept. Choose Resume on the next run to try again.")
+	complete := report.Complete() && !pingStopped
+	saved := false
+
+	if !report.Complete() && report.Evaluated() == 0 {
+		color.New(color.FgRed, color.Bold).Println("No candidate was evaluated, result files were not changed.")
+	} else {
+		showGameResults(report, multiPort, xray)
+		if err := utils.SaveGameResults(report, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
+			color.New(color.FgRed).Printf("Error saving results: %v\n", err)
+			complete = false
+		} else {
+			saved = true
+			color.New(color.FgGreen).Println("Full report saved to " + utils.GameReportFile)
+			color.New(color.FgGreen).Println("Passed IPs saved to " + utils.GameListFile)
 		}
-		printScanStats(elapsed, end)
-		return
 	}
 
-	if cp != nil && !report.Interrupted {
-		cp.MarkCompleted()
-	}
-
-	top := report.Results
-	if len(top) > scanner.GameResultLimit {
-		top = top[:scanner.GameResultLimit]
-	}
-	utils.PrintGameResults(top, multiPort, xray)
-
-	if xray && !top[0].UDP {
-		fmt.Println()
-		color.New(color.FgYellow, color.Bold).Println("Warning: no UDP reply came through your config.")
-		color.New(color.FgYellow).Println("Most online games need UDP. Values were measured over TCP.")
-		color.New(color.FgYellow).Println("Try a config whose server supports UDP.")
-	}
-	fmt.Println()
-
-	saved := true
-	if err := utils.SaveGameResults(report.Results, "clean_ips.txt", multiPort, xray); err != nil {
-		saved = false
-		color.New(color.FgRed).Printf("Error saving file: %v\n", err)
-	} else {
-		color.New(color.FgGreen).Println("Results saved to clean_ips.txt")
-	}
-
-	list := make([]scanner.IPResult, len(top))
-	for i, r := range top {
-		list[i] = scanner.IPResult{IP: r.IP, Port: r.Port}
-	}
-	if err := utils.SaveSimpleResults(list, pingResults, "clean_ips_list.txt", multiPort); err != nil {
-		saved = false
-		color.New(color.FgRed).Printf("Error saving simple list: %v\n", err)
-	} else {
-		color.New(color.FgGreen).Println("Simple IP list saved to clean_ips_list.txt")
+	if cp != nil {
+		if complete {
+			cp.MarkCompleted()
+		} else {
+			color.New(color.FgYellow).Println("Scan is not finished. Choose Resume on the next run to continue.")
+		}
 	}
 
 	if saved {
 		signal.Stop(sigChan)
-		utils.ExportResultsToDownloads(os.Stdout, utils.DefaultExportDeps(), []string{"clean_ips.txt", "clean_ips_list.txt"})
-	} else {
-		fmt.Println()
-		color.New(color.FgYellow).Println("Results were not copied to the Android Downloads folder because one or both result files could not be saved.")
+		utils.ExportResultsToDownloads(os.Stdout, utils.DefaultExportDeps(), []string{utils.GameReportFile, utils.GameListFile})
 	}
 
 	printScanStats(elapsed, end)
