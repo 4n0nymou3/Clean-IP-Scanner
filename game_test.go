@@ -340,7 +340,168 @@ func TestGameStateCheckpointAndSecondSaveFailure(t *testing.T) {
 			t.Fatalf("%s still claims completion", file)
 		}
 	}
-	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") || !strings.Contains(output, "were removed") {
+	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") || !strings.Contains(output, "were removed") ||
+		strings.Contains(output, "Previous result files were not changed") {
 		t.Fatalf("unexpected state:\n%s", output)
+	}
+}
+
+const (
+	previousReport = "# Status: interrupted\nprevious report\n"
+	previousList   = "# Scan status: interrupted\nprevious list\n"
+)
+
+func saveScenario(t *testing.T) *scanner.Checkpoint {
+	t.Helper()
+	gameSandbox(t)
+	os.WriteFile(utils.GameReportFile, []byte(previousReport), 0644)
+	os.WriteFile(utils.GameListFile, []byte(previousList), 0644)
+	rename, remove := utils.GameFileRename, utils.GameFileRemove
+	t.Cleanup(func() { utils.GameFileRename, utils.GameFileRemove = rename, remove })
+	return gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
+}
+
+func failBackupRemoval(at int) {
+	remove, calls := utils.GameFileRemove, 0
+	utils.GameFileRemove = func(path string) error {
+		if strings.Contains(path, ".tmp-") {
+			calls++
+			if calls == at {
+				return errors.New("backup is busy")
+			}
+		}
+		return remove(path)
+	}
+}
+
+func temporaryFiles(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob(".game_ips*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func finishScenario(t *testing.T, report scanner.GameReport, cp *scanner.Checkpoint) string {
+	t.Helper()
+	return capture(t, func() { finish(report, cp, latencyDone) })
+}
+
+func TestGameSaveCleanSuccess(t *testing.T) {
+	cp := saveScenario(t)
+	output := finishScenario(t, scanner.GameReport{}, cp)
+	assertOutcome(t, "completed", output)
+	if strings.Contains(output, "cleanup") || temporaryFiles(t) != nil {
+		t.Fatalf("unexpected warning or leftovers %v:\n%s", temporaryFiles(t), output)
+	}
+}
+
+func TestGameSaveBackupCleanupFailureIsNotASaveFailure(t *testing.T) {
+	for name, at := range map[string]int{"first backup": 1, "second backup": 2} {
+		t.Run(name, func(t *testing.T) {
+			cp := saveScenario(t)
+			failBackupRemoval(at)
+			output := finishScenario(t, scanner.GameReport{}, cp)
+			assertOutcome(t, "completed", output)
+			left := temporaryFiles(t)
+			if len(left) != 1 {
+				t.Fatalf("backup not kept: %v", left)
+			}
+			want := []string{previousReport, previousList}[at-1]
+			if readFile(t, left[0]) != want {
+				t.Fatalf("wrong backup content: %q", readFile(t, left[0]))
+			}
+			for _, message := range []string{"Full report saved to", "backup cleanup failed", left[0], "backup is busy"} {
+				if !strings.Contains(output, message) {
+					t.Fatalf("missing %q:\n%s", message, output)
+				}
+			}
+			for _, message := range []string{"Previous result files were not changed", "Error saving results"} {
+				if strings.Contains(output, message) {
+					t.Fatalf("contradicting %q:\n%s", message, output)
+				}
+			}
+			for _, file := range []string{utils.GameReportFile, utils.GameListFile} {
+				if strings.Contains(readFile(t, file), "previous") {
+					t.Fatalf("%s was rolled back", file)
+				}
+			}
+		})
+	}
+}
+
+func TestGameSaveBackupCleanupFailureKeepsRealScanState(t *testing.T) {
+	cp := saveScenario(t)
+	failBackupRemoval(2)
+	report := scanner.GameReport{Interrupted: true, NotTested: []scanner.PingResult{target("1.1.1.1", 443)}}
+	output := finishScenario(t, report, cp)
+	assertOutcome(t, "interrupted", output)
+}
+
+func TestGameSaveCommitFailure(t *testing.T) {
+	cp := saveScenario(t)
+	rename := utils.GameFileRename
+	utils.GameFileRename = func(from, to string) error {
+		if to == utils.GameListFile {
+			return errors.New("replace refused")
+		}
+		return rename(from, to)
+	}
+	output := finishScenario(t, scanner.GameReport{}, cp)
+	if readFile(t, utils.GameReportFile) != previousReport || readFile(t, utils.GameListFile) != previousList {
+		t.Fatal("rollback did not restore the previous files")
+	}
+	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") ||
+		!strings.Contains(output, "replace refused") || !strings.Contains(output, "Previous result files were not changed") ||
+		strings.Contains(output, "saved to") || temporaryFiles(t) != nil {
+		t.Fatalf("wrong outcome %v:\n%s", temporaryFiles(t), output)
+	}
+}
+
+func TestGameSaveRollbackFailure(t *testing.T) {
+	cp := saveScenario(t)
+	rename, reportRenames := utils.GameFileRename, 0
+	utils.GameFileRename = func(from, to string) error {
+		if to == utils.GameListFile {
+			return errors.New("replace refused")
+		}
+		if to == utils.GameReportFile {
+			reportRenames++
+			if reportRenames > 1 {
+				return errors.New("restore refused")
+			}
+		}
+		return rename(from, to)
+	}
+	output := finishScenario(t, scanner.GameReport{}, cp)
+	for _, message := range []string{"replace refused", "restore refused", "could not be fully restored", "may not match", "Scan not finished"} {
+		if !strings.Contains(output, message) {
+			t.Fatalf("missing %q:\n%s", message, output)
+		}
+	}
+	if strings.Contains(output, "Previous result files were not changed") || strings.Contains(output, "saved to") {
+		t.Fatalf("false claim:\n%s", output)
+	}
+	if scanner.LoadCheckpoint() == nil {
+		t.Fatal("checkpoint was completed")
+	}
+	if _, err := os.Stat(utils.GameReportFile); !os.IsNotExist(err) {
+		t.Fatal("a misleading report remains")
+	}
+	left := temporaryFiles(t)
+	if readFile(t, utils.GameListFile) != previousList || len(left) != 1 || readFile(t, left[0]) != previousReport {
+		t.Fatalf("unexpected files: %v", left)
+	}
+}
+
+func TestGameSaveRewriteWithCleanupFailureStaysIncomplete(t *testing.T) {
+	cp := saveScenario(t)
+	blockCheckpointWrites(t)
+	failBackupRemoval(3)
+	output := finishScenario(t, scanner.GameReport{}, cp)
+	assertOutcome(t, "incomplete", output)
+	if !strings.Contains(output, "backup cleanup failed") || strings.Contains(output, "Error saving results") {
+		t.Fatalf("wrong messages:\n%s", output)
 	}
 }
