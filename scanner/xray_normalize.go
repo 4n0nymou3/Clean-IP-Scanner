@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -513,7 +512,7 @@ func PreflightXrayConfig(ports []int) ([]string, error) {
 			return nil, fmt.Errorf("your configuration is invalid: %v", err)
 		}
 		testErr := runXrayConfigTest(cfgPath)
-		os.Remove(cfgPath)
+		removeXrayTempConfig(cfgPath)
 		if testErr != nil {
 			var rejected *coreRejectedError
 			if errors.As(testErr, &rejected) {
