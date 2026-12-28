@@ -406,7 +406,7 @@ func validateJSONConfig(content string) error {
 	if err != nil {
 		return err
 	}
-	os.Remove(tempPath)
+	removeXrayTempConfig(tempPath)
 	return nil
 }
 
@@ -714,8 +714,8 @@ func parseSSURL(rawURL string, scanIP string, override int) (map[string]interfac
 
 func buildBaseConfig(inbound, outbound map[string]interface{}) map[string]interface{} {
 	return map[string]interface{}{
-		"log":      map[string]interface{}{"loglevel": "none"},
-		"inbounds": []interface{}{inbound},
+		"log":       map[string]interface{}{"loglevel": "none"},
+		"inbounds":  []interface{}{inbound},
 		"outbounds": []interface{}{outbound},
 		"routing": map[string]interface{}{
 			"domainStrategy": "AsIs",
@@ -730,18 +730,7 @@ func writeTempConfig(cfg map[string]interface{}) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal config: %v", err)
 	}
-	tempFile, err := os.CreateTemp("", "xray_cfg_*.json")
-	if err != nil {
-		return "", fmt.Errorf("failed to create temp file: %v", err)
-	}
-	rememberTempConfig(tempFile.Name())
-	if _, err := tempFile.Write(data); err != nil {
-		tempFile.Close()
-		os.Remove(tempFile.Name())
-		return "", fmt.Errorf("failed to write temp config: %v", err)
-	}
-	tempFile.Close()
-	return tempFile.Name(), nil
+	return createXrayTempConfig(data)
 }
 
 func buildConfigFromURL(rawURL string, scanIP string, socksPort int, override int) (string, *xraySocksInfo, error) {
@@ -982,7 +971,7 @@ func SelfTestXray() error {
 	if err != nil {
 		return fmt.Errorf("Failed to write self-test config: %v", err)
 	}
-	defer os.Remove(cfgPath)
+	defer removeXrayTempConfig(cfgPath)
 	var out lockedBuffer
 	core, err := startXrayProcess("./xray/xray", cfgPath, &out, &out)
 	if err != nil {
@@ -1019,7 +1008,7 @@ func testIPViaXray(ip *net.IPAddr, port int) (recv int, totalDelay time.Duration
 		recordDiag("configError", label, fmt.Sprintf("build config: %v", err))
 		return
 	}
-	defer os.Remove(configPath)
+	defer removeXrayTempConfig(configPath)
 	var stderrBuf lockedBuffer
 	core, err := startXrayProcess("./xray/xray", configPath, io.Discard, &stderrBuf)
 	if err != nil {
