@@ -209,6 +209,9 @@ func askResumeOrNew() bool {
 func main() {
 	clearScreen()
 
+	scanner.CleanupStaleXrayTemp()
+	defer scanner.CloseXrayTemp()
+
 	utils.PrintHeader()
 	utils.PrintDesigner()
 
