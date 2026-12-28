@@ -276,7 +276,46 @@ func TestSaveGameResultsReportsCleanupFailure(t *testing.T) {
 		}
 		return nil
 	}})
-	if err := save(report, list); !errors.Is(err, syscall.EBUSY) {
-		t.Fatalf("cleanup failure hidden: %v", err)
+	err := save(report, list)
+	var cleanup *GameCleanupError
+	if !errors.As(err, &cleanup) || !errors.Is(err, syscall.EBUSY) || errors.Is(err, ErrGameRollback) {
+		t.Fatalf("cleanup failure hidden or misreported: %v", err)
+	}
+	if len(cleanup.Paths) != 2 || !exists(cleanup.Paths[0]) || !exists(cleanup.Paths[1]) {
+		t.Fatalf("remaining backups not reported: %v", cleanup.Paths)
+	}
+	if !strings.Contains(content(report), "completed") || !strings.Contains(content(list), "completed") {
+		t.Fatal("new files were rolled back")
+	}
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func TestCommitFailureWithCleanupFailureIsNotACleanupWarning(t *testing.T) {
+	_, report, list := storePaths(t, true)
+	inject(t, &faults{
+		rename: func(_, to string) error {
+			if to == list {
+				return syscall.EIO
+			}
+			return nil
+		},
+		remove: func(path string) error {
+			if strings.Contains(path, ".tmp-") {
+				return syscall.EBUSY
+			}
+			return nil
+		},
+	})
+	err := save(report, list)
+	var cleanup *GameCleanupError
+	if errors.As(err, &cleanup) || !errors.Is(err, syscall.EIO) || !errors.Is(err, syscall.EBUSY) {
+		t.Fatalf("failed commit misreported: %v", err)
+	}
+	if content(report) != oldReport || content(list) != oldList {
+		t.Fatal("old files were not preserved")
 	}
 }
