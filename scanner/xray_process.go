@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
 	"runtime"
 	"sync"
@@ -15,23 +14,15 @@ import (
 var xrayStopGrace = time.Second
 
 type xrayProcess struct {
-	cmd        *exec.Cmd
-	configPath string
-	exited     chan struct{}
+	cmd    *exec.Cmd
+	exited chan struct{}
 }
 
 var (
 	xrayProcessMu    sync.Mutex
 	xrayProcesses    = map[*xrayProcess]struct{}{}
 	xrayShuttingDown bool
-	xrayTempConfigs  = map[string]struct{}{}
 )
-
-func rememberTempConfig(path string) {
-	xrayProcessMu.Lock()
-	defer xrayProcessMu.Unlock()
-	xrayTempConfigs[path] = struct{}{}
-}
 
 type lockedBuffer struct {
 	mu  sync.Mutex
@@ -56,7 +47,7 @@ func startXrayProcess(binary, configPath string, stdout, stderr io.Writer) (*xra
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second
-	p := &xrayProcess{cmd: cmd, configPath: configPath, exited: make(chan struct{})}
+	p := &xrayProcess{cmd: cmd, exited: make(chan struct{})}
 	started := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -71,7 +62,6 @@ func startXrayProcess(binary, configPath string, stdout, stderr io.Writer) (*xra
 		err := cmd.Start()
 		if err == nil {
 			xrayProcesses[p] = struct{}{}
-			xrayTempConfigs[configPath] = struct{}{}
 		}
 		xrayProcessMu.Unlock()
 		started <- err
@@ -119,10 +109,6 @@ func ShutdownXray() {
 	for p := range xrayProcesses {
 		running = append(running, p)
 	}
-	configs := make([]string, 0, len(xrayTempConfigs))
-	for path := range xrayTempConfigs {
-		configs = append(configs, path)
-	}
 	xrayProcessMu.Unlock()
 
 	var wg sync.WaitGroup
@@ -134,7 +120,5 @@ func ShutdownXray() {
 		}(p)
 	}
 	wg.Wait()
-	for _, path := range configs {
-		os.Remove(path)
-	}
+	xrayTemp.close(true)
 }
