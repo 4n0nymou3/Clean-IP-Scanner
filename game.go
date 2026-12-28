@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -98,6 +99,8 @@ func cleanupOnHangup() {
 	}()
 }
 
+var saveGameResults = utils.SaveGameResults
+
 func gameScanEnd(report scanner.GameReport, latency latencyState) scanEnd {
 	switch {
 	case latency == latencyStopped || report.Interrupted:
@@ -142,8 +145,11 @@ func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime
 	showGameResults(report, multiPort, xray)
 
 	save := func(status utils.GameStatus) bool {
-		if err := utils.SaveGameResults(report, status, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
+		if err := saveGameResults(report, status, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
 			color.New(color.FgRed).Printf("Error saving results: %v\n", err)
+			if !errors.Is(err, utils.ErrGameRollback) {
+				color.New(color.FgYellow).Println("Previous result files were not changed.")
+			}
 			return false
 		}
 		return true
@@ -160,6 +166,13 @@ func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime
 			status := gameStatus(report, end, latency)
 			status.Details = append(status.Details, "The checkpoint could not be updated")
 			saved = save(status)
+			if !saved {
+				if err := utils.DiscardGameResults(utils.GameReportFile, utils.GameListFile); err != nil {
+					color.New(color.FgRed).Printf("Result files may be wrong, delete them: %v\n", err)
+				} else {
+					color.New(color.FgYellow).Println("Result files were removed to avoid a wrong status.")
+				}
+			}
 		}
 	}
 
