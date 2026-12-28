@@ -76,33 +76,52 @@ func TestXrayProcessLifecycle(t *testing.T) {
 	}
 }
 
+func startRegisteredCore(t *testing.T, script string) (*xrayProcess, string) {
+	t.Helper()
+	binary, _ := fakeCore(t, script)
+	config, err := createXrayTempConfig([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := startXrayProcess(binary, config, io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	return p, config
+}
+
 func TestShutdownXrayStopsEveryCoreAndRemovesConfigs(t *testing.T) {
+	freshTempStore(t)
 	t.Cleanup(func() {
 		xrayProcessMu.Lock()
 		xrayShuttingDown = false
 		xrayProcessMu.Unlock()
 	})
-	one, configOne := startFake(t, "trap '' TERM\nwhile :; do sleep 0.05; done")
-	two, configTwo := startFake(t, "while :; do sleep 0.05; done")
-	_, finished := fakeCore(t, "exit 0")
-	rememberTempConfig(finished)
-	ShutdownXray()
-	if _, err := os.Stat(finished); !os.IsNotExist(err) {
-		t.Fatal("config of an already stopped core was not removed")
+	one, configOne := startRegisteredCore(t, "trap '' TERM\nwhile :; do sleep 0.05; done")
+	two, configTwo := startRegisteredCore(t, "while :; do sleep 0.05; done")
+	finished, err := createXrayTempConfig([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
 	}
+	runDir := xrayTemp.dir
+	ShutdownXray()
 	for _, p := range []*xrayProcess{one, two} {
 		if !gone(p) {
 			t.Fatalf("core %d survived", p.cmd.Process.Pid)
 		}
 	}
-	for _, config := range []string{configOne, configTwo} {
-		if _, err := os.Stat(config); !os.IsNotExist(err) {
-			t.Fatalf("config %s was not removed", config)
+	for _, path := range []string{configOne, configTwo, finished, runDir} {
+		if exists(path) {
+			t.Fatalf("%s was not removed", path)
 		}
 	}
 	binary, config := fakeCore(t, "sleep 5")
 	if _, err := startXrayProcess(binary, config, io.Discard, io.Discard); err == nil {
 		t.Fatal("a core started during shutdown")
+	}
+	if _, err := createXrayTempConfig([]byte("{}")); err == nil {
+		t.Fatal("a config was created during shutdown")
 	}
 }
 
