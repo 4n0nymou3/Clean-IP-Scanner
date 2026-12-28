@@ -2,7 +2,6 @@ package utils
 
 import (
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -158,8 +157,8 @@ func SaveGameResults(report scanner.GameReport, status GameStatus, reportFile, l
 	writeSection(&full, "Selected but not tested", gameEndpoints(report.NotTested, showPort))
 	writeSection(&full, "Passed latency screening only, never quality tested", gameEndpoints(report.Screened, showPort))
 
-	if err := os.WriteFile(reportFile, []byte(full.String()), 0644); err != nil {
-		return err
-	}
-	return os.WriteFile(listFile, []byte(list.String()), 0644)
+	return commitFiles([]*pendingFile{
+		{path: reportFile, data: []byte(full.String())},
+		{path: listFile, data: []byte(list.String())},
+	})
 }
