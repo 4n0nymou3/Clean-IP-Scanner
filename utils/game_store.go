@@ -10,6 +10,24 @@ import (
 
 var ErrGameRollback = errors.New("previous result files could not be fully restored")
 
+type GameCleanupError struct {
+	Paths []string
+	Err   error
+}
+
+func (e *GameCleanupError) Error() string {
+	return fmt.Sprintf("backup cleanup failed: %v", e.Err)
+}
+
+func (e *GameCleanupError) Unwrap() error {
+	return e.Err
+}
+
+var (
+	GameFileRename = os.Rename
+	GameFileRemove = os.Remove
+)
+
 type stagedFile interface {
 	Name() string
 	Write([]byte) (int, error)
@@ -34,8 +52,8 @@ var gameFiles = fileOps{
 		return file, nil
 	},
 	readFile: os.ReadFile,
-	rename:   os.Rename,
-	remove:   os.Remove,
+	rename:   func(from, to string) error { return GameFileRename(from, to) },
+	remove:   func(path string) error { return GameFileRemove(path) },
 }
 
 type pendingFile struct {
@@ -114,12 +132,28 @@ func (p *pendingFile) restore() error {
 }
 
 func commitFiles(files []*pendingFile) (result error) {
+	committed := false
 	defer func() {
+		var cleanup error
+		var left []string
 		for _, p := range files {
-			result = errors.Join(result, discardTemp(p.next))
+			temporary := []string{p.next}
 			if !p.keep {
-				result = errors.Join(result, discardTemp(p.backup))
+				temporary = append(temporary, p.backup)
 			}
+			for _, path := range temporary {
+				if err := discardTemp(path); err != nil {
+					cleanup = errors.Join(cleanup, err)
+					left = append(left, path)
+				}
+			}
+		}
+		switch {
+		case cleanup == nil:
+		case committed:
+			result = &GameCleanupError{Paths: left, Err: cleanup}
+		default:
+			result = errors.Join(result, cleanup)
 		}
 	}()
 
@@ -138,6 +172,7 @@ func commitFiles(files []*pendingFile) (result error) {
 		}
 		p.next = ""
 	}
+	committed = true
 	return nil
 }
 
