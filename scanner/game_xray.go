@@ -725,7 +725,7 @@ func xrayGameProbe(ctx context.Context, pr PingResult) (gameMeasurement, error) 
 	if err != nil {
 		return none, fmt.Errorf("build config: %w", err)
 	}
-	defer os.Remove(configPath)
+	defer removeXrayTempConfig(configPath)
 	if err := enableUDPInbound(configPath); err != nil {
 		return none, fmt.Errorf("build config: %w", err)
 	}
