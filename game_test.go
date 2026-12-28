@@ -2,9 +2,11 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -275,11 +277,70 @@ func TestGameStateLatencyFailureAndEmptyRuns(t *testing.T) {
 }
 
 func TestGameStateSaveFailure(t *testing.T) {
+	for name, blocked := range map[string]string{"report blocked": utils.GameReportFile, "list blocked": utils.GameListFile} {
+		t.Run(name, func(t *testing.T) {
+			gameSandbox(t)
+			other := utils.GameListFile
+			if blocked == other {
+				other = utils.GameReportFile
+			}
+			previous := "# Status: interrupted\nprevious run\n"
+			os.WriteFile(other, []byte(previous), 0644)
+			os.Mkdir(blocked, 0755)
+			cp := gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
+			output := capture(t, func() { finish(scanner.GameReport{}, cp, latencyDone) })
+			if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") {
+				t.Fatalf("checkpoint completed although results were not saved:\n%s", output)
+			}
+			if readFile(t, other) != previous {
+				t.Fatalf("%s was changed:\n%s", other, readFile(t, other))
+			}
+			if strings.Contains(output, "saved to") || !strings.Contains(output, "Previous result files were not changed") {
+				t.Fatalf("wrong save messages:\n%s", output)
+			}
+			if left, _ := filepath.Glob(".game_ips*"); left != nil {
+				t.Fatalf("temporary files left: %v", left)
+			}
+		})
+	}
+}
+
+func blockCheckpointWrites(t *testing.T) {
+	t.Helper()
+	if err := os.Mkdir("scan_checkpoint.json.tmp", 0755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGameStateCheckpointUpdateFailure(t *testing.T) {
 	gameSandbox(t)
-	os.Mkdir(utils.GameReportFile, 0755)
 	cp := gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
+	blockCheckpointWrites(t)
 	output := capture(t, func() { finish(scanner.GameReport{}, cp, latencyDone) })
-	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") {
-		t.Fatalf("checkpoint completed although results were not saved:\n%s", output)
+	assertOutcome(t, "incomplete", output)
+}
+
+func TestGameStateCheckpointAndSecondSaveFailure(t *testing.T) {
+	gameSandbox(t)
+	old := saveGameResults
+	t.Cleanup(func() { saveGameResults = old })
+	calls := 0
+	saveGameResults = func(r scanner.GameReport, s utils.GameStatus, report, list string, showPort bool) error {
+		calls++
+		if calls > 1 {
+			return errors.New("disk full")
+		}
+		return old(r, s, report, list, showPort)
+	}
+	cp := gameCheckpoint(t, []scanner.PingResult{target("1.1.1.1", 443)})
+	blockCheckpointWrites(t)
+	output := capture(t, func() { finish(scanner.GameReport{}, cp, latencyDone) })
+	for _, file := range []string{utils.GameReportFile, utils.GameListFile} {
+		if _, err := os.Stat(file); !os.IsNotExist(err) {
+			t.Fatalf("%s still claims completion", file)
+		}
+	}
+	if scanner.LoadCheckpoint() == nil || !strings.Contains(output, "Scan not finished") || !strings.Contains(output, "were removed") {
+		t.Fatalf("unexpected state:\n%s", output)
 	}
 }
