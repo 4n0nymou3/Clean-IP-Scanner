@@ -144,17 +144,31 @@ func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime
 
 	showGameResults(report, multiPort, xray)
 
-	save := func(status utils.GameStatus) bool {
-		if err := saveGameResults(report, status, utils.GameReportFile, utils.GameListFile, multiPort); err != nil {
-			color.New(color.FgRed).Printf("Error saving results: %v\n", err)
-			if !errors.Is(err, utils.ErrGameRollback) {
-				color.New(color.FgYellow).Println("Previous result files were not changed.")
-			}
-			return false
+	save := func(status utils.GameStatus, rewrite bool) bool {
+		err := saveGameResults(report, status, utils.GameReportFile, utils.GameListFile, multiPort)
+		if err == nil {
+			return true
 		}
-		return true
+		var cleanup *utils.GameCleanupError
+		if errors.As(err, &cleanup) {
+			color.New(color.FgYellow).Println("Warning: new results were saved, but backup cleanup failed:")
+			for _, path := range cleanup.Paths {
+				color.New(color.FgYellow).Println("  " + path)
+			}
+			color.New(color.FgYellow).Println(cleanup.Err.Error())
+			return true
+		}
+		color.New(color.FgRed).Printf("Error saving results: %v\n", err)
+		switch {
+		case rewrite:
+		case errors.Is(err, utils.ErrGameRollback):
+			color.New(color.FgYellow).Println("Result files may not match this scan, check them before use.")
+		default:
+			color.New(color.FgYellow).Println("Previous result files were not changed.")
+		}
+		return false
 	}
-	saved := save(gameStatus(report, end, latency))
+	saved := save(gameStatus(report, end, latency), false)
 	if !saved && end == scanCompleted {
 		end = scanIncomplete
 	}
@@ -165,7 +179,7 @@ func finishGameScan(report scanner.GameReport, cp *scanner.Checkpoint, startTime
 			end = scanIncomplete
 			status := gameStatus(report, end, latency)
 			status.Details = append(status.Details, "The checkpoint could not be updated")
-			saved = save(status)
+			saved = save(status, true)
 			if !saved {
 				if err := utils.DiscardGameResults(utils.GameReportFile, utils.GameListFile); err != nil {
 					color.New(color.FgRed).Printf("Result files may be wrong, delete them: %v\n", err)
